@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>JARVIS</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body data-state="idle">
+  <aside class="side left">
+    <h1>JARVIS</h1>
+    <section>
+      <h2>Awaz</h2>
+      <div class="seg" id="voice"><button data-v="male">Male</button><button data-v="female">Female</button></div>
+    </section>
+    <section class="tools">
+      <h2>Tools</h2>
+      <ul id="tools"></ul>
+    </section>
+    <button id="reset" class="ghost">Nayi baat-cheet</button>
+  </aside>
+
+  <main>
+    <div class="stage">
+      <img id="avatar" src="avatar.png" alt="JARVIS robot">
+      <p id="status" aria-live="polite">Ready</p>
+    </div>
+    <div class="term">
+      <div class="term-bar">Live logs</div>
+      <div id="log"></div>
+    </div>
+  </main>
+
+  <aside class="side right">
+    <div id="chat"></div>
+    <form id="ask">
+      <input id="text" placeholder="Yahan likhein…" autocomplete="off" aria-label="Message">
+      <button type="button" id="mic" aria-label="Mic">🎤</button>
+      <button aria-label="Send">➤</button>
+    </form>
+  </aside>
+
+  <dialog id="confirm">
+    <form method="dialog">
+      <p>Ye chalaun?</p>
+      <pre id="cmd"></pre>
+      <div class="row"><button value="no" class="ghost">Nahi</button><button value="yes">Haan</button></div>
+    </form>
+  </dialog>
+  <script src="app.js"></script>
+</body>
+</html>

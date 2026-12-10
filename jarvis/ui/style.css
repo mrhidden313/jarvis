@@ -1,0 +1,55 @@
+:root { --bg: #0b0d12; --panel: #10131a; --line: #1e2330; --fg: #e7e9ee; --muted: #8b93a7; --accent: #d97757; --listen: #4cc9f0; }
+* { box-sizing: border-box; }
+body { margin: 0; height: 100vh; overflow: hidden; display: grid; grid-template-columns: 230px 1fr 380px;
+  background: var(--bg); color: var(--fg); font: 14px/1.5 "Segoe UI", system-ui, sans-serif; }
+button { font: inherit; color: inherit; background: var(--accent); border: 0; border-radius: 8px; padding: 8px 14px; cursor: pointer; }
+button.ghost { background: transparent; border: 1px solid var(--line); }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+.side { background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
+.left { border-right: 1px solid var(--line); padding: 20px 16px; gap: 24px; }
+.left h1 { margin: 0; font-size: 20px; letter-spacing: 5px; color: var(--accent); }
+.left h2 { margin: 0 0 8px; font-size: 11px; font-weight: 600; letter-spacing: 1.5px; text-transform: uppercase; color: var(--muted); }
+.seg { display: flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.seg button { flex: 1; border-radius: 0; background: transparent; }
+.seg button.active { background: var(--accent); }
+.tools { min-height: 0; overflow-y: auto; }
+#tools { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+#tools b { display: block; font: 600 12px Consolas, monospace; color: var(--accent); }
+#tools span { font-size: 12px; color: var(--muted); }
+#reset { margin-top: auto; }
+
+main { display: grid; grid-template-rows: 1fr 1fr; min-width: 0; min-height: 0; }
+.stage { display: grid; place-content: center; justify-items: center; gap: 14px; border-bottom: 1px solid var(--line);
+  background: radial-gradient(circle at 50% 45%, #1c1511, var(--bg) 65%); }
+#avatar { width: 220px; image-rendering: pixelated; filter: drop-shadow(0 0 18px rgb(217 119 87 / .35)); animation: float 4s ease-in-out infinite; transition: filter .3s; }
+#status { margin: 0; color: var(--muted); letter-spacing: 1px; }
+body[data-state=listening] #avatar { filter: drop-shadow(0 0 30px rgb(76 201 240 / .85)); }
+body[data-state=listening] #status { color: var(--listen); }
+body[data-state=thinking] #avatar { animation-duration: 1s; }
+body[data-state=speaking] #avatar { animation: talk .3s ease-in-out infinite alternate; }
+@keyframes float { 50% { transform: translateY(-8px); } }
+@keyframes talk { to { transform: translateY(-4px) scale(1.04); } }
+
+.term { display: flex; flex-direction: column; min-height: 0; background: #07090d; }
+.term-bar { padding: 6px 14px; font-size: 11px; letter-spacing: 1.5px; text-transform: uppercase; color: var(--muted); border-bottom: 1px solid var(--line); }
+#log { flex: 1; overflow-y: auto; padding: 8px 14px; font: 12.5px/1.6 "Cascadia Mono", Consolas, monospace; white-space: pre-wrap; word-break: break-word; }
+.line { color: var(--muted); }
+.k-you { color: var(--fg); } .k-jarvis { color: var(--accent); } .k-mic { color: var(--listen); } .k-llm { color: #c792ea; }
+.k-tool { color: #ffcb6b; } .k-tts { color: #8bd49c; } .k-ctx { color: #89ddff; } .k-err { color: #ff6b6b; } .k-sys { color: var(--fg); }
+
+.right { border-left: 1px solid var(--line); }
+#chat { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+.msg { max-width: 85%; padding: 8px 12px; border-radius: 12px; white-space: pre-wrap; }
+.msg.user { align-self: flex-end; background: #1f2636; }
+.msg.jarvis { align-self: flex-start; background: #151922; border: 1px solid var(--line); }
+#ask { display: flex; gap: 8px; padding: 12px; border-top: 1px solid var(--line); }
+#text { flex: 1; min-width: 0; padding: 8px 12px; font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; }
+#mic { background: var(--line); }
+body[data-state=listening] #mic { background: var(--listen); color: #000; }
+
+dialog { width: min(560px, 90vw); padding: 20px; color: var(--fg); background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+dialog::backdrop { background: rgb(0 0 0 / .6); }
+dialog p { margin: 0 0 10px; font-weight: 600; }
+dialog pre { margin: 0 0 16px; padding: 12px; background: #07090d; border-radius: 8px; white-space: pre-wrap; word-break: break-all; font: 13px Consolas, monospace; }
+.row { display: flex; justify-content: flex-end; gap: 8px; }
