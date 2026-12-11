@@ -1,9 +1,11 @@
 """Checks for JARVIS. Offline: .venv/Scripts/python test_jarvis.py   With Gemini (brain and voice), Edge TTS, Ollama and Chrome: add --live"""
-import array, asyncio, contextlib, io, json, queue, re, sys, tempfile, threading, time, wave
+import array, asyncio, contextlib, io, json, os, queue, re, shutil, sys, tempfile, threading, time, wave, zipfile
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+os.environ["JARVIS_HOME"] = tempfile.mkdtemp(prefix="jarvis-test-")  # the test run's memory, reminders and chats stay out of the real JARVIS Home
 from google.genai import errors, types
-from jarvis import agent, core, tools, voice
+from jarvis import agent, core, reminders, screen, tools, voice
 from jarvis.agent import Agent
 
 sys.stdout.reconfigure(encoding="utf-8")
@@ -129,7 +131,7 @@ assert [c.role for c in a.history[-4:]] == ["user", "model", "user", "model"] an
 heard_turns = []  # overheard talk is marked, and the model may answer <quiet>
 a.clients = [SimpleNamespace(models=SimpleNamespace(generate_content=lambda model, contents, config: heard_turns.append(contents[-1].parts[0].text) or
     types.GenerateContentResponse(candidates=[types.Candidate(content=types.Content(role="model", parts=[types.Part.from_text(text="<quiet>")]))])))]
-assert a.ask("haan main aa raha hoon", overheard=True)[1] == "<quiet>" and "open mic, no name" in heard_turns[0]
+assert a.ask("haan main aa raha hoon", kind="overheard")[1] == "<quiet>" and "open mic, no name" in heard_turns[0]
 answers = iter([[], [types.Part.from_text(text="Ji.")]])  # an empty answer first, as seen in real use
 a.clients = [SimpleNamespace(models=SimpleNamespace(generate_content=lambda model, contents, config: types.GenerateContentResponse(
     candidates=[types.Candidate(content=types.Content(role="model", parts=next(answers)))])))]
@@ -254,7 +256,7 @@ assert api._quiet.wait(3) and spoken_lines == ["[cheerful] Shuru!", "Ho gaya."]
 api.send("Jarvis ruko")  # a stop word ends the task and the voice, and is not a new task
 assert api._turn == 3 and api._inbox.empty()
 api.send("Jarvis, Desktop pe kya hai?")
-assert api._inbox.get_nowait() == (4, "Jarvis, Desktop pe kya hai?", False)
+assert api._inbox.get_nowait() == (4, "Jarvis, Desktop pe kya hai?", "user")
 voice.say = real_say
 voice._clients, voice._rest = {}, {}
 
@@ -280,6 +282,271 @@ try:
 except RuntimeError:
     pass
 assert a.history == before, "a failed summary must not drop old turns"
+
+# JARVIS Home: the test run writes only into its temporary folder
+assert core.DATA == Path(os.environ["JARVIS_HOME"]) and all(d.is_dir() for d in (core.WORK, core.DOWNLOADS, core.CHATS))
+
+# feature switches: a feature switched off in Settings takes its tool away; computer use starts off
+names = lambda: [f.__name__ for f in tools.active()]
+assert len(tools.ALL) == 15 and "computer" not in names() and "web_search" in names()
+core.settings["search"], core.settings["computer"] = False, True
+assert "web_search" not in names() and "computer" in names()
+core.settings["search"], core.settings["computer"] = True, False
+
+# reminders: a wrong or passed time is refused with the reason; due ones fire once, marked late; repeating ones move on, weekdays skip the weekend
+now = datetime(2026, 12, 11, 9, 0)  # a Friday
+for bad, reason in [(("2026-12-11 08:00", "chai"), "already passed"), (("kal subah", "chai"), "must look like"),
+                    (("2026-12-11 10:00", " "), "say what"), (("2026-12-11 10:00", "chai", "monthly"), "repeat must be")]:
+    try:
+        reminders.add(*bad, now=now)
+        raise AssertionError(f"expected {bad} to be refused")
+    except ValueError as e:
+        assert reason in str(e), e
+r1 = reminders.add("2026-12-11 09:10", "Namaz ka waqt", now=now)
+r2 = reminders.add("2026-12-11 17:00", "Daftar band", "weekdays", now=now)
+r3 = reminders.add("2026-12-11 08:30", "Paani piyo", "hourly", now=now)  # a repeating one whose start has passed begins at its next time
+assert r3["at"] == "2026-12-11 09:30" and [r["id"] for r in reminders.upcoming()] == [r1["id"], r3["id"], r2["id"]]
+assert reminders.due(now) == [] and "Fri 11 Dec 17:00 (weekdays): Daftar band" in reminders.describe(r2)
+fired = reminders.due(datetime(2026, 12, 11, 17, 5))  # JARVIS was closed all day: each comes once, with how late it is
+assert sorted((f["text"], f["late"]) for f in fired) == [("Daftar band", 5), ("Namaz ka waqt", 475), ("Paani piyo", 455)]
+assert {r["text"]: r["at"] for r in reminders.upcoming()} == {"Paani piyo": "2026-12-11 17:30", "Daftar band": "2026-12-14 17:00"}  # Friday -> Monday
+assert reminders.due(datetime(2026, 12, 11, 17, 6)) == []
+assert "Removed" in tools.reminder(action="remove", text="PAANI") and tools.reminder(action="remove", text="kuch aur").startswith("Error")
+assert "already passed" in tools.reminder(action="add", when="2020-01-01 10:00", text="chai") and "Daftar band" in tools.reminder(action="list")
+reminders.remove("daftar")
+assert tools.reminder(action="list") == "No reminders set."
+
+# memory: one short line per fact, no repeats; passwords, keys, PINs and card numbers never reach the file; remove takes lines out
+assert tools.memory(action="add", note="Chai bina   cheeni peete hain") == "Saved to memory."
+assert tools.memory(action="add", note="- chai bina cheeni peete hain") == "Already in memory."
+assert "hidden" in tools.memory(action="add", note="Gmail ka password hai Farman@123 aur card 4111 1111 1111 1111")
+saved = core.MEMORY.read_text(encoding="utf-8")
+assert saved.startswith("<!--") and "- Chai bina cheeni peete hain\n" in saved and "Farman@123" not in saved and "4111" not in saved
+assert "Chai bina cheeni" in Agent()._system() and "pakki memory" not in Agent()._system()  # the note at the top is for the user only
+assert "Removed 1" in tools.memory(action="remove", note="CHAI") and "Chai" not in core.MEMORY.read_text(encoding="utf-8")
+assert tools.memory(action="remove", note="chai").startswith("Error") and not list(core.DATA.glob("*.tmp"))
+fake_key = "AIza" + "0" * 35  # built here, so no key-shaped text sits in the repository
+assert tools.redact(f"key {fake_key} hai") == "key [hidden key] hai" and tools.redact("mera pin 4821 hai, OTP: 553201") == "mera pin [hidden] hai, OTP: [hidden]"
+assert tools.redact("CNIC 17301-1234567-1, phone 0300 1234567, card 5555-5555-5555-4444") == "CNIC 17301-1234567-1, phone 0300 1234567, card [hidden card]"
+
+# documents: Word and Excel become text (tables as rows), a PDF page by page; a scanned PDF (no text in it) goes to Gemini's eyes
+docs = Path(tempfile.mkdtemp())
+cell = lambda t: f"<w:tc><w:p><w:r><w:t>{t}</w:t></w:r></w:p></w:tc>"
+with zipfile.ZipFile(docs / "khat.docx", "w") as z:
+    z.writestr("word/document.xml", '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+               f'<w:p><w:r><w:t>Assalam o alaikum</w:t></w:r></w:p><w:tbl><w:tr>{cell("Cheez")}{cell("Qeemat")}</w:tr><w:tr>{cell("Chai")}{cell("50")}</w:tr></w:tbl>'
+               '</w:body></w:document>')
+out = tools.read_file(file=str(docs / "khat.docx"))
+assert "Assalam o alaikum\nCheez | Qeemat\nChai | 50" in out and "[lines 1-3 of 3]" in out, out
+from openpyxl import Workbook
+book = Workbook()
+book.active.title = "Kharcha"
+for row in [["Cheez", "Raqam"], ["Doodh", 200], ["Total", "=SUM(B2:B2)"]]:
+    book.active.append(row)
+book.save(docs / "kharcha.xlsx")
+assert "--- sheet Kharcha ---\nCheez | Raqam\nDoodh | 200\nTotal" in tools.read_file(file=str(docs / "kharcha.xlsx"))
+book.active.append(["Anday", 300])
+book.save(docs / "kharcha.xlsx")
+os.utime(docs / "kharcha.xlsx", (time.time() + 5, time.time() + 5))
+assert "Anday | 300" in tools.read_file(file=str(docs / "kharcha.xlsx"))  # an edited file is read anew, not from the cache
+def text_pdf(path, text):  # the smallest real PDF with one line of text
+    stream = f"BT /F1 12 Tf 20 100 Td ({text}) Tj ET"
+    objects = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+               "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+               f"<< /Length {len(stream)} >>\nstream\n{stream}\nendstream", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    pdf, offsets = "%PDF-1.4\n", []
+    for n, body in enumerate(objects, 1):
+        offsets.append(len(pdf))
+        pdf += f"{n} 0 obj\n{body}\nendobj\n"
+    xref = len(pdf)
+    pdf += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n" + "".join(f"{o:010} 00000 n \n" for o in offsets)
+    path.write_bytes((pdf + f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF").encode("latin-1"))
+text_pdf(docs / "bill.pdf", "Bijli ka bill 4500 rupay, aakhri tareekh 15 December")
+assert "--- page 1 ---\nBijli ka bill 4500 rupay, aakhri tareekh 15 December" in tools.read_file(file=str(docs / "bill.pdf"))
+from PIL import Image
+Image.new("RGB", (200, 100), "white").save(docs / "scan.pdf")
+looked, real_vision = [], tools.vision
+tools.vision = lambda data, question, mime="image/jpeg": looked.append((data[:5], mime)) or "--- page 1 ---\nScanned bill 4500"
+assert "Scanned bill 4500" in tools.read_file(file=str(docs / "scan.pdf")) and looked == [(b"%PDF-", "application/pdf")]
+(docs / "purana.doc").write_bytes(b"x")
+assert "save it as .docx" in tools.read_file(file=str(docs / "purana.doc"))
+
+# keys for the computer tool
+assert screen.parse_keys("ctrl+shift+s") == [0x11, 0x10, 0x53] and screen.parse_keys(" Win ") == [0x5B] and screen.parse_keys("alt + f4") == [0x12, 0x73]
+try:
+    screen.parse_keys("ctrl+banana")
+    raise AssertionError("expected an unknown key to be refused")
+except ValueError as e:
+    assert "unknown key 'banana'" in str(e)
+
+# computer use, with stand-ins for the mouse, keyboard and screenshot (nothing really moves): Gemini's point (0-1000, y first)
+# becomes a click at that fraction of the desktop; the glow shows each step; moving the mouse takes over; risky clicks ask
+hands, pointer, real_screen, real_overlay = [], [(500, 500)], {n: getattr(screen, n) for n in ("grab", "cursor", "click", "type_text")}, tools.overlay
+screen.grab, screen.cursor = lambda: b"jpeg", lambda: pointer[0]
+screen.click = lambda x, y, button="left", times=1: hands.append(("click", round(x, 3), round(y, 3), button, times))
+screen.type_text = lambda text: hands.append(("type", text))
+tools.overlay = SimpleNamespace(show=lambda step: hands.append(("show", step)), result=lambda ok: hands.append(("result", ok)), hide=lambda: None)
+tools.vision = lambda data, question, mime="image/jpeg": '```json\n{"point": [250, 750]}\n```' if "Find this" in question else "Notepad is open."
+core.settings["mode"], tools._hands["at"] = "none", None
+assert tools.computer(action="look") == "Notepad is open." and not hands
+assert tools.computer(action="click", target="the Save button") == "Did click on 'the Save button'."
+assert hands == [("show", "Click: the Save button"), ("click", 0.75, 0.25, "left", 1), ("result", True)]
+pointer[0], hands[:] = (900, 120), []  # the user grabbed the mouse
+assert "user moved the mouse" in tools.computer(action="type", text="salam") and not hands
+assert tools.computer(action="type", text="salam") == "Typed 5 characters." and ("type", "salam") in hands  # the user said go on
+tools.vision = lambda data, question, mime="image/jpeg": '{"point": null}'
+assert "not on the screen" in tools.computer(action="double_click", target="a purple elephant") and hands[-1] == ("result", False)
+tools.vision = lambda data, question, mime="image/jpeg": '{"point": [1200, -5]}'
+assert tools._aim("anything") == (0.0, 1.0)  # an answer off the edge stays on the screen
+core.settings["mode"], approve[0], asked[:] = "risky", False, []
+assert "said no" in tools.computer(action="click", target="the Send button") and asked == ["Screen: click the Send button"]
+assert tools.computer(action="fly").startswith("Error")
+for n, fn in real_screen.items():
+    setattr(screen, n, fn)
+tools.overlay, tools.vision, tools._hands["at"], asked[:] = real_overlay, real_vision, None, []
+
+# YouTube: words find the top match, a link is used as it is; play opens Chrome; a download reports back as an event when it ends
+opened, real_yt, real_startfile = [], tools._yt_search, os.startfile
+tools._yt_search = lambda query, count: [{"id": "abc123", "title": "Naat", "channel": "Ch", "duration": 3725}][:count]
+os.startfile = lambda item, arguments="": opened.append((item, arguments))
+assert tools.youtube(action="play", query="koi achhi naat") == "Playing: Naat · Ch · 1:02:05 · https://www.youtube.com/watch?v=abc123"
+assert tools.youtube(action="play", query="yeh chalao https://youtu.be/xyz?t=5") == "Playing: https://youtu.be/xyz?t=5"
+assert opened == [("chrome", '"https://www.youtube.com/watch?v=abc123"'), ("chrome", '"https://youtu.be/xyz?t=5"')]
+assert tools.youtube(action="play", query=" ").startswith("Error") and tools.youtube(action="dance", query="x").startswith("Error")
+tools._yt_search = lambda query, count: []
+assert tools.youtube(action="search", query="zzz").startswith("Nothing found") and tools.youtube(action="play", query="zzz").startswith("Error")
+os.startfile, tools._yt_search = real_startfile, real_yt
+import yt_dlp
+class FakeYDL:
+    def __init__(self, options):
+        self.options = options
+    __enter__ = lambda self: self
+    __exit__ = lambda self, *exc: None
+    def extract_info(self, url, download):
+        for hook in self.options["progress_hooks"]:
+            hook({"status": "downloading", "downloaded_bytes": 60, "total_bytes": 100})
+        return {"title": "Naat"}
+    def prepare_filename(self, info):
+        return str(core.DOWNLOADS / "Naat.webm")
+def no_video(options):
+    raise RuntimeError("Video unavailable")
+events, real_event, real_ydl = [], core.event, yt_dlp.YoutubeDL
+core.event, yt_dlp.YoutubeDL = events.append, FakeYDL
+tools._yt_download("https://youtu.be/xyz", audio=True)
+yt_dlp.YoutubeDL = no_video
+tools._yt_download("https://youtu.be/gone", audio=False)
+assert events == [f"Download finished: 'Naat' is saved as {core.DOWNLOADS / ('Naat.mp3' if shutil.which('ffmpeg') else 'Naat.webm')}",
+                  "Download failed (https://youtu.be/gone): Video unavailable"]
+core.event, yt_dlp.YoutubeDL = real_event, real_ydl
+
+# web search, in the background through Tavily: its short answer, then the top results
+tavily_calls, real_tavily = [], tools._tavily
+def fake_tavily(path, body):
+    tavily_calls.append((path, body))
+    if path == "/search":
+        return {"answer": "Python 3.15 is the latest.", "results": [{"title": "Python Releases", "url": "https://www.python.org/downloads/", "content": "Python 3.15.1 Dec 2026"}]}
+    return {"results": [{"url": body["urls"][0], "raw_content": "\n".join(f"line {n}" for n in range(1, 201))}], "failed_results": []}
+tools._tavily = fake_tavily
+assert tools.web_search(query="latest python") == ("Answer drawn from these results: Python 3.15 is the latest.\n\n"
+                                                   "[1] Python Releases - https://www.python.org/downloads/\nPython 3.15.1 Dec 2026")
+assert tavily_calls == [("/search", {"query": "latest python", "max_results": 5, "include_answer": True})]
+# a whole page (docs) through read_file: clean text in pages of 150 lines, one request for both pages
+assert "line 150\n[lines 1-150 of 200]" in tools.read_file(file="https://docs.python.org/3/whatsnew/")
+assert tools.read_file(file="https://docs.python.org/3/whatsnew/", start_line=151).endswith("line 200\n[lines 151-200 of 200]") and len(tavily_calls) == 2
+tools._tavily = lambda path, body: {"results": [], "failed_results": [{"url": body["urls"][0], "error": "blocked"}]}
+assert "couldn't be read (blocked)" in tools.read_file(file="https://example.com/locked")
+core.settings["search"] = False
+assert "switched off" in tools.read_file(file="https://example.com/other")
+core.settings["search"] = True
+# the key: sent as a Bearer token; a used-up key (432) falls back to Tavily's keyless mode; a bad request doesn't retry
+import urllib.error
+sent_headers, replies, real_urlopen = [], [], tools.urllib.request.urlopen
+class Reply(io.BytesIO):
+    status = 200
+    __enter__ = lambda self: self
+    __exit__ = lambda self, *exc: None
+def fake_urlopen(request, timeout):
+    sent_headers.append({k.lower(): v for k, v in request.header_items()})
+    code = replies.pop(0)
+    if code != 200:
+        raise urllib.error.HTTPError(request.full_url, code, "x", {}, io.BytesIO(b'{"detail": "limit"}'))
+    return Reply(b'{"results": []}')
+tools.urllib.request.urlopen, real_key = fake_urlopen, os.environ.get("TAVILY_API_KEY")
+os.environ["TAVILY_API_KEY"], replies[:] = "tvly-test", [432, 200]
+assert real_tavily("/search", {"query": "x"}) == {"results": []}
+assert sent_headers[0]["authorization"] == "Bearer tvly-test" and sent_headers[1]["x-tavily-access-mode"] == "keyless" and "authorization" not in sent_headers[1]
+replies[:], sent_headers[:] = [400], []
+try:
+    real_tavily("/search", {"query": ""})
+    raise AssertionError("expected a bad request to fail")
+except OSError as e:
+    assert "Tavily 400" in str(e) and len(sent_headers) == 1
+del os.environ["TAVILY_API_KEY"]
+replies[:], sent_headers[:] = [200], []
+real_tavily("/search", {"query": "x"})  # no key at all: keyless straight away
+assert "authorization" not in sent_headers[0] and sent_headers[0]["x-tavily-access-mode"] == "keyless"
+tools.urllib.request.urlopen = real_urlopen
+if real_key is not None:
+    os.environ["TAVILY_API_KEY"] = real_key
+
+# Tavily down: Gemini's own Google Search (paid keys) answers, with its sources once each
+def tavily_down(path, body):
+    raise OSError("Tavily 503")
+tools._tavily = tavily_down
+a = Agent()
+web = lambda title, domain: SimpleNamespace(web=SimpleNamespace(title=title, domain=domain))
+a._call = lambda contents, label, chat=False, grounding=False: grounding and SimpleNamespace(text="Peshawar mein aaj 18°C hai. ", candidates=[
+    SimpleNamespace(grounding_metadata=SimpleNamespace(grounding_chunks=[web("weather.com", "weather.com"), web("weather.com", "weather.com"), web("BBC", "bbc.com")]))])
+assert tools.web_search(query="Peshawar weather") == "Peshawar mein aaj 18°C hai.\nSources:\n- weather.com (weather.com)\n- BBC (bbc.com)"
+# free Gemini keys refuse Google Search (a 429 without a retry time): that rests searching on that key for a day, not the chat,
+# and the search opens as a Google page in JARVIS's own Chrome
+def search_refused(model, contents, config):
+    if config.tools and getattr(config.tools[0], "google_search", None):
+        raise errors.APIError(429, {"error": {"message": "You exceeded your current quota"}})
+    return types.GenerateContentResponse(model_version=model)
+a = Agent()
+a.clients = [SimpleNamespace(models=SimpleNamespace(generate_content=search_refused))] * 2
+visited, real_browser, real_read = [], tools._browser, tools._read
+tools._browser, tools._read = lambda: SimpleNamespace(goto=visited.append, bring_to_front=lambda: None), lambda page: "Google: Peshawar 14°C, cloudy"
+assert tools.web_search(query="Peshawar weather") == "Google: Peshawar 14°C, cloudy" and visited == ["https://www.google.com/search?q=Peshawar+weather"]
+assert a.resting[(1, "search")] > time.time() + 80000 and a._call("hi", "test").model_version == core.MODELS[0]
+tools.web_search(query="dollar rate")  # the next search goes to Chrome at once, without asking Google again
+assert visited[-1].endswith("q=dollar+rate") and len(a.resting) == 2
+# "search it and keep Chrome open": the user watches it in the Chrome window, Tavily isn't asked
+tools._tavily, tavily_calls[:] = fake_tavily, []
+assert tools.web_search(query="python 3.15 features", show=True) == "Google: Peshawar 14°C, cloudy" and visited[-1].endswith("q=python+3.15+features") and not tavily_calls
+tools._browser, tools._read, tools._tavily = real_browser, real_read, real_tavily
+
+# the brain's view of a turn: an event is marked and answered in Urdu; a gap of an hour or more since the last message is mentioned
+seen = []
+a = Agent()
+a.clients = [SimpleNamespace(models=SimpleNamespace(generate_content=lambda model, contents, config: seen.append(contents[-1].parts[0].text) or
+    types.GenerateContentResponse(candidates=[types.Candidate(content=types.Content(role="model", parts=[types.Part.from_text(text="Ji.")]))])))]
+assert a.ask("Download finished: 'Naat' is saved as x.mp3", kind="event")[2] == "ur" and seen[-1].split("] ")[0].endswith(" · event")
+for gap, mark in [(5 * 3600, "the user was away 5 hours"), (3 * 86400, "the user was away 3 days"), (600, None)]:
+    core.away = gap
+    a.ask("Salam Jarvis")
+    assert (mark in seen[-1]) if mark else "away" not in seen[-1], seen[-1]
+core.last_activity = time.time() - 7200  # chats: every message goes into Chats/<date>.md, and the gap before the user's message is measured
+core.transcript("you", "Salam")
+core.transcript("jarvis", "Wa alaikum salam")
+assert 7190 < core.away < 7300 and "you:** Salam\n\n" in (core.CHATS / f"{time.strftime('%Y-%m-%d')}.md").read_text(encoding="utf-8")
+
+# events (a reminder due, a download done) wait their turn without stopping the work, and take the turn current when they run;
+# a message overtaken by a newer one is skipped
+api._event("Reminder due now: chai.")
+assert api._inbox.get_nowait() == (None, "Reminder due now: chai.", "event")
+ran, api._turn = [], 7
+api._reply = lambda turn, text, kind: ran.append((turn, text, kind))
+for item in [(6, "purani baat", "user"), (None, "Reminder due now: chai.", "event"), (7, "nayi baat", "user")]:
+    api._inbox.put(item)
+threading.Thread(target=api._worker, daemon=True).start()
+deadline = time.time() + 3
+while len(ran) < 2 and time.time() < deadline:
+    time.sleep(0.05)
+assert ran == [(7, "Reminder due now: chai.", "event"), (7, "nayi baat", "user")]
+api.save_memory("<!-- note -->\r\n- Ali ka birthday 5 May\r\n")  # the Settings page saves what the user typed
+assert api.memory_text() == "<!-- note -->\n- Ali ka birthday 5 May\n"
 print("offline checks passed")
 
 if LIVE:

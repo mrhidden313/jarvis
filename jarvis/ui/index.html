@@ -51,31 +51,133 @@
     </form>
   </dialog>
 
-  <dialog id="settings">
-    <form method="dialog">
-      <fieldset>
-        <legend>Aap ka naam</legend>
-        <input name="name" autocomplete="off" aria-label="Aap ka naam">
-      </fieldset>
-      <fieldset>
-        <legend>Kaam se pehle poochhna</legend>
-        <label><input type="radio" name="mode" value="all"> Har kaam pe poochho</label>
-        <label><input type="radio" name="mode" value="risky"> Sirf khatarnak kaam pe (delete, badalna, kharidna)</label>
-        <label><input type="radio" name="mode" value="none"> Kabhi mat poochho (poori ijazat)</label>
-      </fieldset>
-      <fieldset>
-        <legend>Awaz</legend>
-        <label><input type="radio" name="voice" value="male"> Male</label>
-        <label><input type="radio" name="voice" value="female"> Female</label>
-      </fieldset>
-      <fieldset>
-        <legend>Voice mode</legend>
-        <label><input type="checkbox" name="handsfree"> Hands-free: hamesha sunta rahe, "Jarvis" keh kar bolein</label>
-        <small>Band ho to Space ya 🎤 daba kar rakhein, bolein, phir chhod dein.</small>
-      </fieldset>
-      <div class="row"><button>Theek hai</button></div>
-    </form>
-  </dialog>
+  <section id="settings" class="page" hidden aria-label="Settings">
+    <header class="page-bar">
+      <h2>Settings</h2>
+      <button id="close-settings" class="icon" title="Band karein (Esc)" aria-label="Settings band karein">✕</button>
+    </header>
+    <div class="page-body">
+      <nav class="tabs" role="tablist" aria-label="Settings ke hisse">
+        <button role="tab" data-tab="general" aria-selected="true">⚙️ Aam</button>
+        <button role="tab" data-tab="features" aria-selected="false">✨ Features</button>
+        <button role="tab" data-tab="memory" aria-selected="false">🧠 Memory</button>
+        <button role="tab" data-tab="reminders" aria-selected="false">⏰ Reminders</button>
+        <button role="tab" data-tab="safety" aria-selected="false">🛡️ Hifazat</button>
+      </nav>
+      <form id="settings-form" class="panes" autocomplete="off">
+        <div class="pane" data-pane="general" role="tabpanel">
+          <h3>Aam</h3>
+          <label class="field"><span>Aap ka naam</span><input name="name" aria-label="Aap ka naam"></label>
+          <fieldset>
+            <legend>Awaz</legend>
+            <label><input type="radio" name="voice" value="female"> Female (Aoede)</label>
+            <label><input type="radio" name="voice" value="male"> Male (Charon)</label>
+          </fieldset>
+          <fieldset>
+            <legend>Voice mode</legend>
+            <label><input type="checkbox" name="handsfree"> Hands-free: hamesha sunta rahe, "Jarvis" keh kar bolein</label>
+            <small>Band ho to Space ya 🎤 daba kar rakhein, bolein, phir chhod dein. Kaam ke dauran "Jarvis ruko" ya "bas" se rokein.</small>
+          </fieldset>
+          <div class="card home">
+            <div><b>JARVIS Home</b><small>JARVIS ka apna folder: memory, settings, reminders, chats, downloads aur us ki banayi files.</small><code id="folder"></code></div>
+            <button type="button" id="open-folder" class="ghost">📂 Folder kholein</button>
+          </div>
+        </div>
+
+        <div class="pane" data-pane="features" role="tabpanel" hidden>
+          <h3>Features</h3>
+          <p class="lead">Jo feature band ho, JARVIS us ka tool istemal nahi karta (aur us ka quota bhi nahi lagta).</p>
+          <div class="cards">
+            <article class="feature">
+              <div class="feature-head"><span class="feature-icon">🧠</span>
+                <div><b>Yaad rakhna</b><small>Baat-cheet se aap ki aadatein, pasand aur zaroori baatein khud yaad rakhta hai</small></div>
+                <label class="switch"><input type="checkbox" name="memory" aria-label="Yaad rakhna"><span></span></label></div>
+              <details><summary>Tafseel</summary><ul>
+                <li>Misaal: "Yaad rakhna main chai bina cheeni peeta hoon", "Bhool jao ke main Lahore mein hoon".</li>
+                <li>Sirf lambe arse ki baatein (aadat, pasand, log, projects); aaj ke chhote kaam nahi.</li>
+                <li>Password, API key aur card number khud chhup jaate hain, kabhi save nahi hote.</li>
+                <li>Har nayi baat chat mein "🧠 Yaad kar liya" ke saath dikhti hai. Memory tab mein aap khud bhi likh/mita sakte hain.</li></ul></details>
+            </article>
+            <article class="feature">
+              <div class="feature-head"><span class="feature-icon">🔎</span>
+                <div><b>Web search</b><small>Taaza jawab, latest versions aur docs, peeche peeche (Tavily); chaho to Chrome mein dikha kar</small></div>
+                <label class="switch"><input type="checkbox" name="search" aria-label="Web search"><span></span></label></div>
+              <details><summary>Tafseel</summary><ul>
+                <li>Misaal: "Aaj dollar ka rate kya hai?", "Python ka latest version kya hai?", "FastAPI ke docs dekh kar batao", "Pakistan ka match kis ne jeeta?"</li>
+                <li>Aam taur par search peeche hoti hai (Tavily): koi window nahi khulti, aap ko sirf jawab milta hai. Docs ya article ka poora page bhi isi tarah parhta hai.</li>
+                <li>Code likhne se pehle language/library ka latest version official site (python.org, pypi, npm) se khud check karta hai.</li>
+                <li>"Search karo aur Chrome khula rakho" kahein to JARVIS ki Chrome window mein search hoti hai, aap dekhte hain, aur window khuli rehti hai.</li>
+                <li>Tavily key <code>.env</code> mein hai (mahine ki 1000 searches free). Had khatam ho to bina key wala mode, phir Chrome.</li></ul></details>
+            </article>
+            <article class="feature">
+              <div class="feature-head"><span class="feature-icon">⏰</span>
+                <div><b>Reminders</b><small>Waqt pe yaad dilana, ya waqt pe koi kaam karna</small></div>
+                <label class="switch"><input type="checkbox" name="reminders" aria-label="Reminders"><span></span></label></div>
+              <details><summary>Tafseel</summary><ul>
+                <li>Misaal: "5 baje namaz ka yaad dilana", "10 minute baad chai", "har subah 9 baje Peshawar ka mausam batana".</li>
+                <li>Ek dafa, har ghante, roz, sirf weekdays (Mon–Fri) ya har hafte.</li>
+                <li>JARVIS khula hona chahiye. Band tha to jo reminder reh gaya, agli dafa kholte hi batata hai.</li>
+                <li>Band karne se reminders ruk jaate hain; on karne pe reh jaane wale bata deta hai.</li></ul></details>
+            </article>
+            <article class="feature">
+              <div class="feature-head"><span class="feature-icon">▶️</span>
+                <div><b>YouTube</b><small>Gaane, naat, videos chalana aur download karna</small></div>
+                <label class="switch"><input type="checkbox" name="youtube" aria-label="YouTube"><span></span></label></div>
+              <details><summary>Tafseel</summary><ul>
+                <li>Misaal: "Koi achhi naat lagao", "Atif Aslam ka naya gaana chalao", "is video ka mp3 download karo", "gaana roko", "agla gaana".</li>
+                <li>Aap ke Chrome mein chalta hai. Download background mein hota hai; khatam hone pe JARVIS batata hai.</li>
+                <li>Downloads: JARVIS Home › Downloads (video 1080p tak, audio mp3).</li></ul></details>
+            </article>
+            <article class="feature">
+              <div class="feature-head"><span class="feature-icon">📄</span>
+                <div><b>PDF, Word, Excel parhna</b><small>README, report, invoice, sheet: parh kar khulasa ya jawab</small></div>
+                <span class="always">Hamesha on</span></div>
+              <details><summary>Tafseel</summary><ul>
+                <li>Misaal: "Desktop wali report.pdf ka khulasa karo", "is Excel mein total kitna hai?"</li>
+                <li>PDF (scan ki hui bhi), Word .docx, Excel .xlsx. Purani .doc/.xls ko pehle naye format mein save karna hoga.</li>
+                <li>Parhi hui cheez sirf is baat-cheet mein rehti hai, pakki memory mein nahi jaati.</li></ul></details>
+            </article>
+            <article class="feature danger">
+              <div class="feature-head"><span class="feature-icon">🖱️</span>
+                <div><b>Computer use</b><small>JARVIS aap ka mouse aur keyboard chala kar kisi bhi app mein kaam kare</small></div>
+                <label class="switch"><input type="checkbox" name="computer" aria-label="Computer use"><span></span></label></div>
+              <details><summary>Tafseel aur khatre</summary><ul>
+                <li>Misaal: "Excel mein A1 mein 500 likho", "WhatsApp Desktop mein Ali ki chat kholo", "Settings mein dark mode on karo".</li>
+                <li>Kaam ke dauran screen ke kinare narangi chamakte hain aur upar har qadam dikhta hai.</li>
+                <li>Rokna: mouse hilayein (JARVIS agla qadam nahi uthata aur aap se poochhta hai) ya "Jarvis ruko" bolein.</li>
+                <li>Khatra: ghalat click ho sakta hai. Send / Delete / Buy jaise button pe Hifazat mode ke mutabiq poochhta hai.</li>
+                <li>Screen ki tasveer samajhne ke liye Google Gemini ko jaati hai. Private cheezein khuli hon to on na karein.</li></ul></details>
+            </article>
+          </div>
+        </div>
+
+        <div class="pane" data-pane="memory" role="tabpanel" hidden>
+          <h3>Pakki memory</h3>
+          <p class="lead">JARVIS har baat-cheet mein yeh sab yaad rakhta hai. Woh khud bhi likhta hai; aap yahan likh, badal ya mita sakte hain. Har baat ek line mein, "- " se shuru.</p>
+          <textarea id="memory-text" spellcheck="false" aria-label="Memory"></textarea>
+          <div class="row"><span id="memory-status" aria-live="polite"></span>
+            <button type="button" id="memory-reload" class="ghost">↻ Dobara load</button><button type="button" id="memory-save">Save</button></div>
+        </div>
+
+        <div class="pane" data-pane="reminders" role="tabpanel" hidden>
+          <h3>Reminders</h3>
+          <p class="lead">Naya reminder bol kar ya likh kar lagayein: "5 baje namaz ka yaad dilana", "har subah 9 baje mausam batana".</p>
+          <ul id="reminder-list"></ul>
+        </div>
+
+        <div class="pane" data-pane="safety" role="tabpanel" hidden>
+          <h3>Hifazat</h3>
+          <p class="lead">JARVIS kaam se pehle kab "Ye karun?" poochhe.</p>
+          <fieldset>
+            <legend>Kaam se pehle poochhna</legend>
+            <label><input type="radio" name="mode" value="all"> Har kaam pe poochho</label>
+            <label><input type="radio" name="mode" value="risky"> Sirf khatarnak kaam pe (delete, badalna, kharidna, bhejna)</label>
+            <label><input type="radio" name="mode" value="none"> Kabhi mat poochho (poori ijazat)</label>
+          </fieldset>
+        </div>
+      </form>
+    </div>
+  </section>
   <script src="app.js"></script>
 </body>
 </html>

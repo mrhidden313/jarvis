@@ -1,6 +1,6 @@
 # JARVIS v2 — Plan
 
-> **Status (2026-12-11):** v2.3 (commit nahi hua): Phase 3: "Jarvis ruko / bas karo / stop" se awaaz aur kaam rukta hai, hands-free kaam ke dauran bhi sunta hai, nayi baat purana kaam rokti hai, bina "Jarvis" wali begaani baat pe chup. Kaam ke beech bolta hai (`say`), files likhta hai (`write_file`), apna tool loop (beech mein key busy ho to kaam dobara nahi hota), poora jawab ek TTS request mein, mic ki awaz pe robot hilta hai, `jarvis.log`. v2.2: Stonic AI jaisi awaaz (Gemini 3.8 TTS), developer persona, captcha handling, naya chat panel. v2.1: Settings (3 command modes), voice mode (hands-free / push-to-talk), browser tool, local model fallback. `test_jarvis.py` (offline + `--live`) pass.
+> **Status (2026-12-11):** v2.4 (commit nahi hua): Phase 4 (A+B): pakki memory (JARVIS khud likhta hai, aap Settings mein badalte hain; password/key/card khud chhupte hain), reminders aur waqt pe kaam (restart ke baad bhi; band tha to "late" bata deta hai), waqt ka ehsaas (ghante bhar se zyada ghaib → do lafz, taqreer nahi), web search, PDF/Word/Excel (scanned PDF bhi), YouTube chalana + download (yt-dlp), computer use (mouse/keyboard, default band), `Documents\JARVIS Home` folder, poora Settings page (5 tab). v2.3 (commit `8b3532e`): Phase 3: "Jarvis ruko / bas karo / stop" se awaaz aur kaam rukta hai, hands-free kaam ke dauran bhi sunta hai, nayi baat purana kaam rokti hai, bina "Jarvis" wali begaani baat pe chup. Kaam ke beech bolta hai (`say`), files likhta hai (`write_file`), apna tool loop (beech mein key busy ho to kaam dobara nahi hota), poora jawab ek TTS request mein, mic ki awaz pe robot hilta hai, `jarvis.log`. v2.2: Stonic AI jaisi awaaz (Gemini 3.8 TTS), developer persona, captcha handling, naya chat panel. v2.1: Settings (3 command modes), voice mode (hands-free / push-to-talk), browser tool, local model fallback. `test_jarvis.py` (offline + `--live`) pass.
 > **Chalana:** `RUN.bat` pe double-click (ya `.venv\Scripts\python main.py`).
 > **Jagah:** `Documents\jarvis` · GitHub: `mrhidden313/jarvis` (sirf v2)
 > **Purana version (v1):** `Documents\jarvis 2\version 1\` — poori git history ke saath, sirf reference
@@ -19,20 +19,31 @@ Naya tool sirf tab aayega jab asal mein zaroorat pade.
 
 ---
 
-## 2. Tools — 10
+## 2. Tools — 15
 
 | # | Tool | Kaam | Hifazat |
 |---|------|------|---------|
 | 1 | `run_command` | PowerShell command; 2 min tak intezaar. App/window/server `Start-Process` se (warna JARVIS app band hone tak atka rehta tha, 2026-12-11) | Command mode ke mutabiq (neeche) |
 | 2 | `list_folder` | Folder mein kya hai (size, tareekh) | Sirf parhna |
-| 3 | `read_file` | Text file, 150 lines ek dafa | Sirf parhna; 20 MB se bari nahi |
+| 3 | `read_file` | Text file, aur PDF (scanned bhi: Gemini parhta hai), Word `.docx`, Excel `.xlsx`, aur **web page URL se** (docs, article: Tavily extract, saaf text, 10 min cache); 150 lines ek dafa. Parha hua sirf is baat-cheet mein rehta hai, memory.md mein nahi | Sirf parhna; 20 MB se bari nahi; purani `.doc/.xls` pe "docx mein save karein" |
 | 4 | `find_files` | Naam se dhoondna (10 s / 50 nateejay tak) | Sirf parhna |
 | 5 | `open_item` | File, folder ya app kholna | .exe/.bat/.ps1 jaisi chalne wali file pe poochta hai ("Kabhi mat poochho" ke ilawa) |
 | 6 | `open_chrome` | Aap ke apne Chrome mein link ya Google search (aap ke dekhne ke liye) | — |
-| 7 | `screenshot` | Screen dekh kar sawal ka jawab | Tasveer history mein nahi jaati |
-| 8 | `browser` | JARVIS ka apna Chrome (Playwright): open, read, click, type, screenshot, scroll, back | Send/Buy/Delete/Post jaise button pe poochta hai |
-| 9 | `write_file` | Text file banana ya badalna (code, notes, html); folder khud banta hai | Purani file badalne pe poochta hai ("sirf khatarnak pe" mode mein) |
-| 10 | `say` | Kaam ke beech ek line bolna ("shuru kar rahi hoon", "style.css ho gayi") | — |
+| 7 | `web_search` | Peeche peeche **Tavily** se (`TAVILY_API_KEY` `.env` mein, 1000/mahina free): chhota jawab + top 5 results; user ko sirf nateeja. `show=True` ("Chrome khula rakho"): JARVIS ki Chrome window mein Google search, khuli rehti hai, aage `browser` se. Tavily key khatam → Tavily keyless → Gemini Google Search (sirf paid key) → Chrome. Version ke sawal pe official release page parhta hai (search ka jawab purana tha: 3.14 bataya, python.org pe 3.15.3) | Switch: Settings > Features (web pages parhna bhi isi se) |
+| 8 | `youtube` | play (aap ke Chrome mein), search (top 5), download_video (1080p mp4) / download_audio (mp3) `JARVIS Home\Downloads` mein, peeche chalta hai aur khatam pe batata hai; pause / next (media keys) | Switch |
+| 9 | `browser` | JARVIS ka apna Chrome (Playwright): open, read, click, type, screenshot, scroll, back | Send/Buy/Delete/Post jaise button pe poochta hai |
+| 10 | `screenshot` | Screen dekh kar sawal ka jawab | Tasveer history mein nahi jaati |
+| 11 | `computer` | Mouse aur keyboard: look, click, double/right click, move, type, key, scroll, drag. Cheez lafzon mein batata hai ("neela Save button"), Gemini screenshot pe 0-1000 grid mein dhoondta hai (Gemini ka computer-use model free keys pe 429), click Windows `SendInput` se (DPI/monitors ka asar nahi). Kaam ke dauran screen ke kinare narangi chamakte hain + upar qadam (`overlay.py`: clicks aar-paar, screenshots mein nazar nahi aata) | **Default band.** Mouse hilaya to agla qadam nahi, poochhta hai. Send/Delete/Buy jaisa click Hifazat mode ke mutabiq |
+| 12 | `write_file` | Text file banana ya badalna (code, notes, html); folder khud banta hai | Purani file badalne pe poochta hai ("sirf khatarnak pe" mode mein) |
+| 13 | `memory` | add / remove: pakki baat ek line mein `JARVIS Home\memory.md` mein (aadat, pasand, log, jagah). Khud, bina poochhe; har message ke saath brain ko jaati hai | Password, API key, PIN/OTP/CVV, card number khud `[hidden]`; CNIC/phone nahi chhupte. Switch |
+| 14 | `reminder` | add (waqt + baat, once/hourly/daily/weekdays/weekly) / list / remove. Waqt aane pe JARVIS batata hai ya kaam karta hai ("har subah 9 baje mausam batana") | Switch |
+| 15 | `say` | Kaam ke beech ek line bolna ("shuru kar rahi hoon", "style.css ho gayi") | — |
+
+**Feature switches (Settings > Features):** memory, web search, reminders, YouTube on; computer use off. Band feature ka tool brain ko milta hi nahi (quota bhi nahi lagta). PDF/Word/Excel hamesha on.
+
+**Events:** reminder ka waqt, ya download khatam: chalta kaam nahi rukta; line mein lag kar baad mein brain ko "event" ke taur pe jaata hai, aur woh Urdu mein batata hai. Chat mein 🔔.
+
+**Waqt ka ehsaas:** pichhli baat se ghanta+ guzra ho to message ke saath "the user was away 5 hours" jaata hai; JARVIS zyada se zyada do lafz kehta hai ("kaafi der baad!"), welcome taqreer nahi.
 
 Waqt/tareekh ke liye tool nahi — har message ke sath khud jaati hai.
 
@@ -106,7 +117,7 @@ Gemini 3.8 TTS streaming (Aoede female · Charon male) ──► speaker
 1. **Tool output ki had:** 4,000 characters (shuru + aakhir), beech ka kata.
 2. **Purane tool results:** agle sawal pe 300 characters ka stub — sirf taaza turn ka poora output.
 3. **Compaction:** prompt 16k tokens se bara ho to purani baat 150 alfaaz ki summary ban kar system prompt mein; aakhri 3 turn poore. Jawab bolne ke *baad* chalti hai; fail ho to kuch nahi kat-ta.
-4. **Memory:** `memory.md` mein jo likho (comment ke bahar), har baat-cheet mein yaad (CLAUDE.md jaisa).
+4. **Memory, do qism:** chhoti = yeh baat-cheet (purani baatein summary ban jaati hain; parhi hui files bhi yahin). Pakki = `JARVIS Home\memory.md`: JARVIS `memory` tool se khud likhta hai, aap Settings > Memory mein dekh/badal/save karte hain; har message ke saath jaati hai (CLAUDE.md jaisa).
 5. **RAG nahi:** vector DB ki jagah agent khud `find_files` → `read_file` se dhoondta hai — Claude Code ka tareeqa. Na database, na embeddings, na extra RAM.
 6. **System prompt static** (waqt user message mein) → Gemini ki implicit caching ke liye.
 
@@ -136,7 +147,7 @@ Gemini 3.8 TTS streaming (Aoede female · Charon male) ──► speaker
 
 ---
 
-## 6. Files (~610 lines; v1: 45,000)
+## 6. Files (Python ~1,900 lines, UI ~500; v1: 45,000)
 
 ```
 jarvis/
@@ -145,28 +156,41 @@ jarvis/
 ├── jarvis/
 │   ├── core.py          # .env, settings, UI events, confirm + command mode
 │   ├── agent.py         # Gemini agent, local fallback, context, vision
-│   ├── tools.py         # 10 tools + read-only command check
+│   ├── tools.py         # 15 tools + read-only command check + memory ki hifazat (redact)
+│   ├── reminders.py     # reminders.json: add/due/remove, repeat, late
+│   ├── screen.py        # mouse/keyboard (SendInput), screenshot, overlay ka control
+│   ├── overlay.py       # narangi chamak + qadam card (alag process, tkinter)
 │   ├── voice.py         # mic + live kaan + Gemini TTS (dono Stonic jaise), Edge fallback
 │   └── ui/              # index.html, style.css, app.js, avatar.png
-├── memory.md            # aap ki yaadein (git mein nahi)
 ├── jarvis.log           # Live logs ki copy, masla dhoondne ke liye (git mein nahi; 2 MB pe jarvis.old.log)
+Documents\JARVIS Home\     # JARVIS ka apna ghar (git se bahar; JARVIS_HOME se badla ja sakta hai, tests yahi karte hain)
+├── memory.md            # pakki memory
+├── settings.json        # Settings page ki har cheez
+├── reminders.json
+├── Chats\YYYY-MM-DD.md   # har baat-cheet, roz ki file
+├── Downloads\           # YouTube waghaira
+└── Work\                # JARVIS ki banayi files
+
+jarvis/ (baqi)
 ├── persona.md           # developer (Mr. Farman) ki maloomat; JARVIS sirf poochhne par parhta hai
 ├── test_jarvis.py       # offline; --live = Gemini + TTS bhi
 ├── .env                 # GEMINI_API_KEY — git mein kabhi nahi
 └── requirements.txt
 ```
 
-**Packages:** `google-genai` · `edge-tts` · `sounddevice` · `pywebview` · `pillow` · `playwright` · `ollama`.
+**Packages:** `google-genai` · `edge-tts` · `sounddevice` · `pywebview` · `pillow` · `playwright` · `ollama` · `pypdf` · `openpyxl` · `yt-dlp`. ffmpeg (winget) ho to mp3 aur 1080p; na ho to asli audio file aur 720p tak.
 **Bahar:** Ollama (winget) + `qwen3.5:4b` (3.4 GB, C: SSD pe — E: HDD pe load ~40 s hota). Browser: aap ka installed Chrome (`channel="chrome"`, alag download nahi).
 
 ---
 
-## 7. Aage — sirf zaroorat pe
+## 7. Aage — pending (aap ki list, 2026-12-11)
 
-- Memory: abhi `memory.md` khud likhni hai; baad mein "ye yaad rakho" wala tool.
-- Cron / scheduled kaam.
+- **Awareness** (screen/mahaul ka khayal) — Settings mein on/off (off = tokens bachte hain).
+- **Face lock + hand gestures** — laptop ke camera pe (is PC pe camera nahi).
+- **Avatar video** (larki) aur **cinema** mode.
+- **Pehle se bani awaaz ki lines** (optional) — installable software ke waqt.
+- **Installable software** (installer).
 - Global hotkey (abhi Space sirf jab JARVIS window samne ho).
-- Naye tools — ek ek kar ke, har ek ka test.
 
 ---
 

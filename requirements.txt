@@ -5,3 +5,6 @@ pywebview
 pillow
 playwright
 ollama
+pypdf
+openpyxl
+yt-dlp

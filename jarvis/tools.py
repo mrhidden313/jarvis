@@ -1,11 +1,12 @@
-"""The 8 tools. Gemini (and the local model) read each docstring and the type hints as the tool's description."""
-import fnmatch, functools, io, os, re, subprocess, time
+"""JARVIS's tools. Gemini (and the local model) read each docstring and the type hints as the tool's description."""
+import fnmatch, functools, json, os, re, shutil, subprocess, threading, time, urllib.error, urllib.request, zipfile
 from pathlib import Path
 from urllib.parse import quote_plus
-from PIL import ImageGrab
-from . import core
+from xml.etree import ElementTree
+from . import core, reminders, screen
 
-vision = None  # set by Agent: vision(jpeg_bytes, question) -> answer
+vision = None  # set by Agent: vision(data, question, mime="image/jpeg") -> answer
+search = None  # set by Agent: search(query) -> a short answer with its sources, by Gemini's Google Search
 SKIP_DIRS = {"AppData", "node_modules", "__pycache__", "site-packages", "venv"}
 RUNS_CODE = {".exe", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".msi", ".com", ".scr", ".lnk", ".reg", ".hta", ".jar", ".py"}
 NO = "The user said no. Don't do it another way; ask what they want instead."
@@ -81,14 +82,94 @@ def list_folder(folder: str) -> str:
     return clip(f"{base} ({len(rows)} items)\n" + "\n".join(rows))
 
 
+W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+def _paragraph(p):
+    return "".join(n.text or "" if n.tag == W + "t" else "\t" if n.tag == W + "tab" else "\n" if n.tag in (W + "br", W + "cr") else ""
+                   for n in p.iter())
+
+
+def _docx(path):
+    """A Word file's text, tables as 'cell | cell' rows. A .docx is a zip of XML, so no Word or extra package is needed."""
+    with zipfile.ZipFile(path) as z:
+        body = ElementTree.fromstring(z.read("word/document.xml")).find(W + "body")
+    lines = []
+    for block in body:
+        if block.tag == W + "p":
+            lines.append(_paragraph(block))
+        elif block.tag == W + "tbl":
+            for row in block.iter(W + "tr"):
+                lines.append(" | ".join(" ".join(_paragraph(p) for p in cell.iter(W + "p")).strip() for cell in row.findall(W + "tc")))
+        else:  # content controls and the like hold paragraphs too
+            lines += [_paragraph(p) for p in block.iter(W + "p")]
+    return "\n".join(lines)
+
+
+def _xlsx(path):
+    from openpyxl import load_workbook
+    book, lines = load_workbook(path, read_only=True, data_only=True), []  # data_only: the values formulas worked out, not the formulas
+    try:
+        for sheet in book.worksheets:
+            lines.append(f"--- sheet {sheet.title} ---")
+            for row in sheet.iter_rows(values_only=True):
+                cells = ["" if v is None else str(v) for v in row]
+                while cells and not cells[-1]:
+                    cells.pop()
+                if cells:
+                    lines.append(" | ".join(cells))
+    finally:
+        book.close()
+    return "\n".join(lines)
+
+
+def _pdf(path):
+    from pypdf import PdfReader
+    reader = PdfReader(path)
+    if reader.is_encrypted and not reader.decrypt(""):
+        raise ValueError("the PDF is locked with a password; ask the user for it or to unlock it")
+    pages = [(page.extract_text() or "").strip() for page in reader.pages]
+    if sum(map(len, pages)) < 30 * len(pages):  # hardly any text: scanned pages or photos, so Gemini reads them
+        return vision(Path(path).read_bytes(), "Write out all the text of this document as plain text, page by page; start each page with '--- page N ---'.",
+                      "application/pdf")
+    return "\n".join(f"--- page {n} ---\n{text}" for n, text in enumerate(pages, 1))
+
+
+@functools.lru_cache(maxsize=8)  # reading on page by page doesn't convert the document again; mtime is in the key, so an edited file is read anew
+def _document(path, mtime):
+    """The text of a PDF, Word or Excel file; None for any other file."""
+    ext = Path(path).suffix.lower()
+    if ext in (".doc", ".xls", ".ppt"):
+        raise ValueError(f"the old {ext} format can't be read; ask the user to save it as {ext}x, or open it for them with open_item")
+    return {".pdf": _pdf, ".docx": _docx, ".docm": _docx, ".xlsx": _xlsx, ".xlsm": _xlsx}.get(ext, lambda p: None)(path)
+
+
+@functools.lru_cache(maxsize=8)  # reading on page by page costs no new request; the time bucket keeps a page at most 10 minutes old
+def _webpage(url, bucket):
+    r = _tavily("/extract", {"urls": [url], "format": "markdown"})
+    if not r.get("results"):
+        why = (r.get("failed_results") or [{}])[0].get("error", "no text came back")
+        raise ValueError(f"the page couldn't be read ({why}); open it with browser instead")
+    return r["results"][0].get("raw_content") or ""
+
+
 @tool
 def read_file(file: str, start_line: int = 1) -> str:
-    """Read a text file such as notes, code, logs or csv. Returns up to 150 lines from start_line; call again with a later start_line to read more."""
-    path, start = resolve(file), max(start_line, 1)
+    """Read a file: text (notes, code, logs, csv, README) or a document: PDF (scanned ones too), Word .docx or Excel .xlsx.
+    Also a web page by its URL (documentation, an article, a release page), read in the background as clean text.
+    Returns up to 150 lines from start_line; call again with a later start_line to read more."""
+    start = max(start_line, 1)
+    if re.match(r"https?://", file.strip()):
+        if not core.settings.get("search", True):
+            return "Error: web search is switched off in Settings, so web pages can't be read."
+        lines = _webpage(file.strip(), int(time.time() // 600)).splitlines()
+        part = lines[start - 1:start + 149]
+        return clip("\n".join(part)) + f"\n[lines {start}-{start + len(part) - 1} of {len(lines)}]"
+    path = resolve(file)
     if path.stat().st_size > 20_000_000:
         return "Error: the file is over 20 MB, too big to read."
-    # shortcut: binary files (pdf, docx) come out as garbage; add Gemini document reading when it's needed
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    text = _document(str(path), path.stat().st_mtime)
+    lines = (path.read_text(encoding="utf-8", errors="replace") if text is None else text).splitlines()
     part = lines[start - 1:start + 149]
     return clip("\n".join(part)) + f"\n[lines {start}-{start + len(part) - 1} of {len(lines)}]"
 
@@ -139,11 +220,7 @@ def open_chrome(url_or_search: str) -> str:
 @tool
 def screenshot(question: str = "What is on the screen?") -> str:
     """Look at the user's screen and answer a question about it. Covers all monitors; ask things like 'what does this error say?' or 'which apps are open?'."""
-    image = ImageGrab.grab(all_screens=True)
-    image.thumbnail((1600, 1600))
-    jpeg = io.BytesIO()
-    image.convert("RGB").save(jpeg, "JPEG", quality=80)
-    return vision(jpeg.getvalue(), question)
+    return vision(screen.grab(), question)
 
 
 COMMAND_WAIT = 120  # seconds
@@ -247,6 +324,269 @@ def browser(action: str, target: str = "", text: str = "", enter: bool = False) 
     return _read(page)
 
 
+def _tavily(path, body):
+    """Tavily's web API (/search, /extract) with TAVILY_API_KEY from .env; without a key, or when the key is used up or refused,
+    its keyless mode (rate-limited). Raises OSError when neither answers."""
+    key, error = os.environ.get("TAVILY_API_KEY", "").strip(), ""
+    for auth in ([{"Authorization": f"Bearer {key}"}] if key else []) + [{"X-Tavily-Access-Mode": "keyless"}]:
+        request = urllib.request.Request("https://api.tavily.com" + path, json.dumps(body).encode(), {"Content-Type": "application/json"} | auth)
+        try:
+            with urllib.request.urlopen(request, timeout=30) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            error = f"Tavily {e.code}: {e.read()[:200].decode('utf-8', 'replace')}"
+            if e.code not in (401, 403, 429, 432, 433):  # a bad request, not the key: keyless would fail the same way
+                break
+            core.log("err", f"{error[:120]} ({'key' if 'Authorization' in auth else 'keyless'})")
+    raise OSError(error)
+
+
+@tool
+def web_search(query: str, show: bool = False) -> str:
+    """Search the internet for anything current, or any fact you aren't sure of: news, prices and rates, weather, scores, latest versions,
+    how-tos. Runs in the background and returns a short answer with the top results; read a whole page with read_file and its URL.
+    show=True: search in JARVIS's Chrome window instead, for the user to watch; the window stays open, so you can go on in it with browser."""
+    if not show:
+        try:
+            r = _tavily("/search", {"query": query, "max_results": 5, "include_answer": True})
+            lines = [f"Answer drawn from these results: {r['answer']}"] if r.get("answer") else []
+            lines += [f"\n[{n}] {x.get('title')} - {x.get('url')}\n{(x.get('content') or '').strip()}" for n, x in enumerate(r.get("results") or [], 1)]
+            return clip("\n".join(lines), 6000) if lines else f"Nothing found on the web for '{query}'. Try other words."
+        except OSError as e:  # Tavily down or offline: Gemini's own Google Search (paid keys only), then the Chrome window
+            core.log("err", f"Web search: {e}")
+            try:
+                return search(query)
+            except RuntimeError:
+                pass
+    page = _browser()  # here the user sees the search and can solve a captcha
+    page.goto(web_address(query))
+    page.bring_to_front()
+    return _read(page)
+
+
+# Memory: passwords, keys and card numbers never reach memory.md, even if the model tries to save them
+SECRET = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----|\b(?:AIza[\w-]{30,}|AQ\.[\w-]{20,}|sk-[\w-]{16,}|"
+                    r"gsk_\w{16,}|gh[pousr]_\w{20,}|github_pat_\w{20,}|xox[abprs]-[\w-]{10,}|AKIA[0-9A-Z]{16})", re.S)
+PASSWORD = re.compile(r"\b(password|passcode|passwd|pwd)\b(\W*(?:is|hai|=|:)?\W*)(\S+)", re.I)
+PIN = re.compile(r"\b(pin|otp|cvv)\b(\D{0,12}?)(\d{3,8})\b", re.I)
+CARD = re.compile(r"\b\d(?:[ -]?\d){12,18}\b")
+
+
+def _luhn(digits):
+    total = sum(int(d) if i % 2 == 0 else (int(d) * 2 - 9 if int(d) > 4 else int(d) * 2) for i, d in enumerate(reversed(digits)))
+    return total % 10 == 0
+
+
+def redact(text):
+    text = SECRET.sub("[hidden key]", text)
+    text = PASSWORD.sub(lambda m: m[1] + m[2] + "[hidden]", text)
+    text = PIN.sub(lambda m: m[1] + m[2] + "[hidden]", text)
+    # card numbers pass the Luhn check; a CNIC (12345-1234567-1) or a phone number is left as it is
+    return CARD.sub(lambda m: "[hidden card]" if _luhn(re.sub(r"\D", "", m[0])) and not re.fullmatch(r"\d{5}-\d{7}-\d", m[0]) else m[0], text)
+
+
+MEMORY_HEAD = "<!-- JARVIS ki pakki memory. JARVIS khud bhi likhta hai, aap bhi yahan ya Settings > Memory mein likh/mita sakte hain. -->\n"
+
+
+@tool
+def memory(action: str, note: str = "") -> str:
+    """Your long-term memory of the user, in memory.md; what is in it comes with every message, and the user can edit it in Settings.
+    add: save one lasting fact, habit or preference as one short line (like "Chai bina cheeni peete hain"). remove: delete the lines that contain note.
+    Save only what will still matter in later conversations, without asking: not one-off details, not what is already there.
+    Passwords, keys and card numbers are hidden automatically."""
+    note, path = " ".join(note.split()), core.MEMORY
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else MEMORY_HEAD.splitlines()
+    if action == "add":
+        if not note:
+            return "Error: note is empty."
+        clean = redact(note).lstrip("-• ")
+        if any(line[2:].strip().lower() == clean.lower() for line in lines if line.startswith("- ")):
+            return "Already in memory."
+        core.save(path, "\n".join(lines + [f"- {clean}"]) + "\n")
+        core.emit("message", role="note", text=f"🧠 Yaad kar liya: {clean}")
+        core.emit("memory")
+        return "Saved to memory." + (" A secret in it was hidden." if clean != note.lstrip("-• ") else "")
+    if action == "remove":
+        keep = [line for line in lines if not (note and line.startswith("- ") and note.lower() in line.lower())]
+        if len(keep) == len(lines):
+            return f"Error: no line in memory contains '{note}'."
+        core.save(path, "\n".join(keep) + "\n")
+        core.emit("message", role="note", text=f"🧠 Memory se hata diya: {note}")
+        core.emit("memory")
+        return f"Removed {len(lines) - len(keep)} line(s) from memory."
+    return "Error: action must be add or remove."
+
+
+@tool
+def reminder(action: str, when: str = "", text: str = "", repeat: str = "once") -> str:
+    """Reminders and scheduled tasks: at the time you tell the user, or do the task; they last after a restart.
+    add: when = local date and time 'YYYY-MM-DD HH:MM', worked out from the current time in the message ("in 10 minutes" = now + 10 min);
+    text = what to remind about or do ("namaz ka waqt", "tell the weather in Peshawar"); repeat = once, hourly, daily, weekdays or weekly.
+    list: the upcoming ones. remove: text = the id or words from it."""
+    try:
+        if action == "add":
+            return f"Set: {reminders.describe(reminders.add(when, text, repeat))}"
+        if action == "list":
+            return "\n".join(map(reminders.describe, reminders.upcoming())) or "No reminders set."
+        if action == "remove":
+            gone = reminders.remove(text or when)
+            return "Removed: " + "; ".join(map(reminders.describe, gone)) if gone else f"Error: no reminder matches '{text or when}'. Use list to see them."
+    except ValueError as e:
+        return f"Error: {e}."
+    return "Error: action must be add, list or remove."
+
+
+YOUTUBE_URL = re.compile(r"https?://(www\.|m\.|music\.)?(youtube\.com|youtu\.be)/\S+")
+
+
+def _yt_search(query, count):
+    from yt_dlp import YoutubeDL
+    with YoutubeDL({"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True}) as ydl:
+        return [e for e in ydl.extract_info(f"ytsearch{count}:{query}", download=False).get("entries") or [] if e.get("id")]
+
+
+def _yt_line(e):
+    seconds = int(e.get("duration") or 0)
+    length = f"{seconds // 3600}:{seconds % 3600 // 60:02}:{seconds % 60:02}" if seconds >= 3600 else f"{seconds // 60}:{seconds % 60:02}"
+    return f"{e.get('title')} · {e.get('channel') or e.get('uploader') or '?'} · {length if seconds else 'live'} · https://www.youtube.com/watch?v={e['id']}"
+
+
+def _yt_download(url, audio):
+    """Runs in the background; the brain hears how it went through core.event, and tells the user."""
+    from yt_dlp import YoutubeDL
+    has_ffmpeg, said = bool(shutil.which("ffmpeg")), set()
+
+    def progress(d):
+        if d.get("status") == "downloading" and d.get("total_bytes"):
+            step = int(d["downloaded_bytes"] * 4 / d["total_bytes"]) * 25
+            if step and step < 100 and step not in said:
+                said.add(step)
+                core.log("tool", f"youtube download {step}%")
+    options = {"quiet": True, "no_warnings": True, "noplaylist": True, "windowsfilenames": True, "progress_hooks": [progress],
+               "outtmpl": str(core.DOWNLOADS / "%(title).120B.%(ext)s")}
+    if audio:  # mp3 needs ffmpeg; without it the original audio file (m4a/webm) is kept
+        options |= {"format": "bestaudio/best"} | ({"postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}]}
+                                                   if has_ffmpeg else {})
+    else:  # up to 1080p; without ffmpeg only the single-file formats (up to 720p) can be used
+        options |= ({"format": "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best", "merge_output_format": "mp4"} if has_ffmpeg
+                    else {"format": "best[ext=mp4]/best"})
+    try:
+        with YoutubeDL(options) as ydl:
+            info = ydl.extract_info(url, download=True)
+            path = Path(ydl.prepare_filename(info))
+        if audio and has_ffmpeg:
+            path = path.with_suffix(".mp3")
+        elif not audio and has_ffmpeg:
+            path = path.with_suffix(".mp4")
+        core.event(f"Download finished: '{info.get('title')}' is saved as {path}")
+    except Exception as e:
+        core.event(f"Download failed ({url}): {e}")
+
+
+@tool
+def youtube(action: str, query: str = "") -> str:
+    """YouTube songs, naats, videos and podcasts. play: find the best match for query (words or a link) and play it in the user's Chrome;
+    search: the top 5 results; download_video / download_audio (mp3): save it to JARVIS's Downloads folder in the background, and you get
+    a message when it's done; pause: pause or resume whatever is playing; next: skip to the next track."""
+    if action in ("pause", "next"):
+        screen.press("playpause" if action == "pause" else "nexttrack")  # the media keys: work for YouTube in Chrome and other players
+        return "Done."
+    if not query.strip():
+        return "Error: say what to find (words or a YouTube link)."
+    if action == "search":
+        return "\n".join(map(_yt_line, _yt_search(query, 5))) or f"Nothing found on YouTube for '{query}'."
+    link = YOUTUBE_URL.search(query)
+    found = None if link else (_yt_search(query, 1) or [None])[0]
+    if not link and not found:
+        return f"Error: nothing found on YouTube for '{query}'."
+    url = link[0] if link else f"https://www.youtube.com/watch?v={found['id']}"
+    if action == "play":
+        try:
+            os.startfile("chrome", arguments=f'"{url}"')
+        except OSError:  # no Chrome: the default browser
+            os.startfile(url)
+        return f"Playing: {_yt_line(found) if found else url}"
+    if action in ("download_video", "download_audio"):
+        threading.Thread(target=_yt_download, args=(url, action == "download_audio"), daemon=True).start()
+        return f"Downloading in the background to {core.DOWNLOADS}: {_yt_line(found) if found else url}. You'll get a message when it's done."
+    return "Error: action must be play, search, download_video, download_audio, pause or next."
+
+
+# Computer use: JARVIS aims by describing the target in words; Gemini finds it on a screenshot (0-1000 grid, what Gemini is trained on)
+POINT = ('Find this on the screenshot: {target}\nAnswer with only JSON {{"point": [y, x]}}, numbers 0-1000 across the whole image '
+         '(y from the top, x from the left), at the centre of it. If it is not on the screen, answer {{"point": null}}.')
+LOOK = ("Describe the screen for someone who will operate it with the mouse: which app and window is in front, the main text, "
+        "the buttons, fields and menus you see, and what is selected or has the focus.")
+overlay = screen.Overlay()
+_hands = {"at": None, "last": 0.0}  # where JARVIS left the pointer: if the user moves it, they have taken over
+
+
+def _aim(target):
+    answer = vision(screen.grab(), POINT.format(target=target))
+    m = re.search(r'"point"\s*:\s*\[\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\]', answer or "")
+    if not m:
+        raise LookupError(f"'{target}' is not on the screen; use look to see what is there, or describe it differently")
+    y, x = (min(max(float(v) / 1000, 0.0), 1.0) for v in m.groups())
+    return x, y
+
+
+@tool
+def computer(action: str, target: str = "", text: str = "") -> str:
+    """Use the user's screen like a person, with the mouse and keyboard: for desktop apps, dialogs and anything the other tools can't reach.
+    look: see the screen (target = a question, or empty for an overview). click, double_click, right_click, move: target = the thing,
+    described as it looks ("the blue Save button", "the search box at the top", "the second song in the list").
+    type: text = what to type where the cursor is. key: text = keys like "enter", "ctrl+s", "alt+tab", "win". scroll: target = up or down,
+    text = how many notches (default 5). drag: target = from where, text = to where.
+    Look first, act, and look again after a step that matters. If the user moves the mouse, you are stopped: ask before going on."""
+    if action == "look":
+        return vision(screen.grab(), target or LOOK)
+    if _hands["at"] and time.time() - _hands["last"] < 120:
+        (x0, y0), (x1, y1) = _hands["at"], screen.cursor()
+        if abs(x1 - x0) + abs(y1 - y0) > 40:
+            _hands["at"] = None
+            overlay.hide()
+            return "Stopped: the user moved the mouse, so they are using the PC now. Ask before you go on."
+    verbs = {"click": "Click", "double_click": "Double-click", "right_click": "Right-click", "move": "Pointer", "type": "Typing",
+             "key": "Keys", "scroll": "Scroll", "drag": "Drag"}
+    if action not in verbs:
+        return "Error: action must be look, click, double_click, right_click, move, type, key, scroll or drag."
+    risky = action in ("click", "double_click") and bool(RISKY_CLICK.search(target))
+    if not core.allowed(f"Screen: {verbs[action].lower()} {target or ''} {text or ''}".strip(), risky=risky):
+        return NO
+    overlay.show(f"{verbs[action]}: {target or text}")
+    try:
+        if action in ("click", "double_click", "right_click", "move"):
+            if not target:
+                raise ValueError("say what to click: target = the thing, in words")
+            x, y = _aim(target)
+            if action == "move":
+                screen.move(x, y)
+            else:
+                screen.click(x, y, "right" if action == "right_click" else "left", 2 if action == "double_click" else 1)
+            out = f"Did {action} on '{target}'."
+        elif action == "type":
+            screen.type_text(text)
+            out = f"Typed {len(text)} characters."
+        elif action == "key":
+            screen.press(text)
+            out = f"Pressed {text}."
+        elif action == "scroll":
+            notches = int(text or 5)
+            screen.scroll(notches if target == "up" else -notches)
+            out = f"Scrolled {target or 'down'} {notches}."
+        else:
+            (x1, y1), (x2, y2) = _aim(target), _aim(text)
+            screen.drag(x1, y1, x2, y2)
+            out = f"Dragged '{target}' to '{text}'."
+    except (LookupError, ValueError, OSError) as e:
+        overlay.result(False)
+        return f"Error: {e}"
+    time.sleep(0.6)  # let the app react before the next look
+    _hands.update(at=screen.cursor(), last=time.time())
+    overlay.result(True)
+    return out
+
+
 @tool
 def say(message: str) -> str:
     """Say something to the user out loud right away while you keep working: your plan when a task starts, or a short update after a big step.
@@ -255,4 +595,11 @@ def say(message: str) -> str:
     return "Said. Keep working."
 
 
-ALL = [list_folder, read_file, write_file, find_files, open_item, open_chrome, screenshot, run_command, browser, say]
+ALL = [list_folder, read_file, write_file, find_files, open_item, open_chrome, web_search, youtube, browser, screenshot, computer,
+       run_command, memory, reminder, say]
+FEATURES = {"memory": "memory", "web_search": "search", "reminder": "reminders", "youtube": "youtube", "computer": "computer"}  # tool -> its switch
+
+
+def active():
+    """The tools the brain gets: a feature switched off in Settings takes its tool away."""
+    return [f for f in ALL if core.settings.get(FEATURES.get(f.__name__, ""), True)]

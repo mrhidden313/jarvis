@@ -1,5 +1,5 @@
-"""Shared config (.env) and the event bridge to the UI."""
-import itertools, json, os, threading, time
+"""Shared config (.env), JARVIS's own folder in Documents, settings, and the event bridge to the UI."""
+import ctypes, itertools, json, os, threading, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -15,7 +15,31 @@ KEYS = [os.environ[k] for k in sorted(os.environ, key=lambda k: (len(k), k))
 MODELS = os.environ.get("GEMINI_MODELS", "gemini-3.5-flash-lite,gemini-2.5-flash,gemini-3.6-flash").replace(" ", "").split(",")
 LOCAL_MODEL = os.environ.get("LOCAL_MODEL", "qwen3.5:4b")  # Ollama; answers when every Gemini key is out
 HOME = Path.home()
-MEMORY = ROOT / "memory.md"
+
+
+def _documents():
+    """The user's Documents folder, also when Windows has moved it (OneDrive, another drive)."""
+    guid = (ctypes.c_byte * 16).from_buffer_copy(bytes.fromhex("D09AD3FD8F23AF46ADB46C85480369C7"))  # FOLDERID_Documents
+    path = ctypes.c_wchar_p()
+    try:
+        if ctypes.windll.shell32.SHGetKnownFolderPath(guid, 0, None, ctypes.byref(path)) == 0:
+            return Path(path.value)
+    finally:
+        ctypes.windll.ole32.CoTaskMemFree(path)
+    return HOME / "Documents"
+
+
+# JARVIS's own folder: what it knows and keeps for the user (memory, settings, reminders, chats) and what it makes (Work, Downloads).
+# It works outside this folder too; this is just where its things live. JARVIS_HOME moves it (the tests use a temporary one).
+DATA = Path(os.environ.get("JARVIS_HOME") or _documents() / "JARVIS Home")
+WORK, DOWNLOADS, CHATS = DATA / "Work", DATA / "Downloads", DATA / "Chats"
+for folder in (WORK, DOWNLOADS, CHATS):
+    folder.mkdir(parents=True, exist_ok=True)
+MEMORY, SETTINGS, REMINDERS = DATA / "memory.md", DATA / "settings.json", DATA / "reminders.json"
+if "JARVIS_HOME" not in os.environ:  # only the real folder takes over the files that lived in the program folder until 2026-12-11
+    for old, new in ((ROOT / "memory.md", MEMORY), (ROOT / "settings.json", SETTINGS)):
+        if old.exists() and not new.exists():
+            old.replace(new)
 PERSONA = ROOT / "persona.md"  # about the developer; JARVIS reads it only when asked about him, to keep prompts small
 COMPACT_AT = 16_000  # prompt tokens; past this, older turns get summarized
 VOICES = {"male": {"ur": "ur-PK-AsadNeural", "en": "en-GB-RyanNeural"},
@@ -24,9 +48,22 @@ VOICES = {"male": {"ur": "ur-PK-AsadNeural", "en": "en-GB-RyanNeural"},
 LOG = ROOT / "jarvis.log"  # the same lines as the Live logs panel, kept to find out later what went wrong (git ignores it)
 if LOG.exists() and LOG.stat().st_size > 2_000_000:
     LOG.replace(LOG.with_suffix(".old.log"))
-SETTINGS = ROOT / "settings.json"
-# mode: when to ask before acting. all = everything, risky = deleting/changing/buying only, none = never
-settings = {"voice": "male", "mode": "risky", "handsfree": False, "name": os.environ.get("USERNAME", "")} | (json.loads(SETTINGS.read_text()) if SETTINGS.exists() else {})
+# mode: when to ask before acting. all = everything, risky = deleting/changing/buying only, none = never.
+# memory, search, reminders, youtube, computer: features the user can switch off (or on) in Settings.
+settings = ({"voice": "male", "mode": "risky", "handsfree": False, "name": os.environ.get("USERNAME", ""),
+             "memory": True, "search": True, "reminders": True, "youtube": True, "computer": False}
+            | (json.loads(SETTINGS.read_text(encoding="utf-8")) if SETTINGS.exists() else {}))
+
+
+def save(path, text):
+    """Write then swap, so a crash mid-write never leaves a broken or half file."""
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+def save_settings():
+    save(SETTINGS, json.dumps(settings, indent=1))
 
 _sink, _backlog, _waiting, _ids = None, [], {}, itertools.count(1)
 
@@ -56,6 +93,26 @@ def log(kind, msg):
 
 def speak(text):
     """Say a line out loud now, while the work goes on; main.py puts JARVIS's voice here."""
+
+
+def event(text):
+    """Something happened that JARVIS should tell the user about: a reminder is due, a download finished. main.py hands it to the brain."""
+
+
+_newest = max(CHATS.glob("*.md"), key=lambda p: p.stat().st_mtime, default=None)
+last_activity = _newest.stat().st_mtime if _newest else 0.0  # when the last message was said, by anyone, across restarts
+away = 0.0  # seconds between the user's latest message and the message before it
+
+
+def transcript(who, text):
+    """Every message goes into Chats/<date>.md: the record the user (and JARVIS, with read_file) can look back at."""
+    global last_activity, away
+    now = time.time()
+    if who == "you":
+        away = now - last_activity if last_activity else 0.0
+    last_activity = now
+    with (CHATS / f"{time.strftime('%Y-%m-%d')}.md").open("a", encoding="utf-8") as f:
+        f.write(f"**{time.strftime('%H:%M')} {who}:** {text}\n\n")
 
 
 def confirm(command):

@@ -1,8 +1,8 @@
 """JARVIS v2. Run:  .venv/Scripts/python main.py   (or double-click RUN.bat)"""
-import base64, json, queue, threading, time
+import base64, os, queue, re, threading, time
 from pathlib import Path
 import webview
-from jarvis import core, tools, voice
+from jarvis import core, reminders, tools, voice
 from jarvis.agent import Agent
 
 HEARD = core.ROOT / "heard"
@@ -20,22 +20,25 @@ class Api:
         # Lines to speak, in order: updates while JARVIS works (the say tool), then the reply. Each line carries its turn,
         # and a newer turn (a new message, or Space pressed) silences every older line at once.
         self._lines, self._turn, self._working = queue.Queue(), 0, 0
-        core.speak = self._update
+        core.speak, core.event = self._update, self._event
         threading.Thread(target=self._worker, daemon=True).start()
         threading.Thread(target=self._speaker, daemon=True).start()
+        threading.Thread(target=self._clock, daemon=True).start()
         threading.Thread(target=voice.warm, daemon=True).start()  # the voice's Gemini clients take ~1 s each to make
         if core.settings["handsfree"]:
             self.set("handsfree", True)
 
-    def send(self, text, overheard=False):
+    def send(self, text, kind="user"):
+        """A message from the user (kind "overheard": the open mic heard it without "Jarvis")."""
         self._turn += 1  # a new message silences what JARVIS was saying and ends its task at the next step
         if voice.is_stop(text):  # "ruko", "bas karo", "stop": nothing new to do
             core.log("you", text)
+            core.transcript("you", text)
             core.emit("message", role="user", text=text)
             core.emit("state", value="idle")
             return
         self._quiet.clear()
-        self._inbox.put((self._turn, text, overheard))
+        self._inbox.put((self._turn, text, kind))
 
     def ptt(self, down, t):
         """Space or the mic button: held = recording, released = send. t orders a press and release that reach Python out of order."""
@@ -64,16 +67,34 @@ class Api:
         core.answer(key, ok)
 
     def setup(self):
-        return {**core.settings, "tools": [[f.__name__, f.__doc__.split(".")[0]] for f in tools.ALL]}
+        return {**core.settings, "folder": str(core.DATA), "tools": [[f.__name__, re.split(r"\.\s", f.__doc__, maxsplit=1)[0]] for f in tools.active()]}  # "Word .docx" is no sentence end
 
     def set(self, key, value):
         if key not in core.settings:
             return
         core.settings[key] = value
-        core.SETTINGS.write_text(json.dumps(core.settings))
+        core.save_settings()
+        if key in tools.FEATURES.values():
+            core.log("sys", f"Feature {key}: {'on' if value else 'off'}")
         if key == "handsfree" and value and not (self._handsfree_thread and self._handsfree_thread.is_alive()):
             self._handsfree_thread = threading.Thread(target=self._handsfree, daemon=True)
             self._handsfree_thread.start()
+
+    def memory_text(self):
+        return core.MEMORY.read_text(encoding="utf-8") if core.MEMORY.exists() else tools.MEMORY_HEAD
+
+    def save_memory(self, text):
+        core.save(core.MEMORY, text.replace("\r\n", "\n"))
+        core.log("sys", "Memory save ho gayi (Settings se)")
+
+    def reminder_list(self):
+        return [r | {"label": reminders.describe(r).split(" [id")[0]} for r in reminders.upcoming()]
+
+    def remove_reminder(self, key):
+        reminders.remove(key)
+
+    def open_folder(self, name=""):
+        os.startfile(core.DATA / name)
 
     def reset(self):
         self._agent.reset()
@@ -94,7 +115,7 @@ class Api:
                 continue
             busy, named = not self._quiet.is_set(), voice.WAKE.search(text)
             if text and (named or voice.is_stop(text) or (not busy and time.time() < self._followup)):
-                self.send(text, overheard=not named)
+                self.send(text, "user" if named else "overheard")
             elif text and busy:
                 core.log("mic", f"(kaam ke dauran 'Jarvis' ya 'ruko' nahi kaha, chhod diya) {text}")
             elif text:
@@ -134,28 +155,59 @@ class Api:
         core.log("mic", f"{len(pcm) / 32000:.1f}s awaz (peak {voice.peak(pcm)}) → {how} {time.time() - start:.1f}s: {text or '(kuch samajh nahi aaya)'}")
         return text
 
+    def _event(self, text):
+        """A reminder that is due, or a background job that ended: queued like a message, but it doesn't stop what JARVIS is doing."""
+        self._quiet.clear()
+        self._inbox.put((None, text, "event"))
+
+    def _clock(self):
+        """Every 15 s, reminders whose time has come go to the brain as events; at start, also the ones missed while JARVIS was closed."""
+        while True:
+            if core.settings["reminders"]:
+                try:
+                    for r in reminders.due():
+                        late = f" It was due {r['late']} minutes ago, while JARVIS was closed or the PC was asleep." if r["late"] > 2 else ""
+                        self._event(f"Reminder due now: {r['text']}.{late}")
+                except Exception as e:  # a broken reminders file must not stop the clock
+                    core.log("err", f"Reminders: {e}")
+            time.sleep(15)
+
     def _worker(self):
         while True:
-            turn, text, overheard = self._inbox.get()
+            turn, text, kind = self._inbox.get()
+            if turn is None:
+                turn = self._turn  # an event belongs to whatever turn is current when its time comes
+            elif turn != self._turn:  # a newer message or a stop word came before this one could start
+                core.log("you", f"{text}  (chhod diya: is ke baad nayi baat aa gayi)")
+                core.emit("message", role="user", text=text)
+                if self._inbox.empty():
+                    self._quiet.set()
+                continue
             try:
-                self._reply(turn, text, overheard)
+                self._reply(turn, text, kind)
             except Exception as e:
                 core.log("err", f"{type(e).__name__}: {e}")
                 core.emit("message", role="jarvis", text=str(e)[:300])  # failures show in the chat too, not only in the logs
                 core.emit("state", value="idle")
                 self._quiet.set()
 
-    def _reply(self, turn, text, overheard=False):
+    def _reply(self, turn, text, kind="user"):
         self._working = turn
-        core.log("you", text)
-        core.emit("message", role="user", text=text)
+        event = kind == "event"
+        core.log("event" if event else "you", text)
+        core.transcript("event" if event else "you", text)
+        core.emit("message", role="note" if event else "user", text=f"🔔 {text}" if event else text)
         core.emit("state", value="thinking")
-        shown, spoken, lang = self._agent.ask(text, lambda: self._turn != turn, overheard)  # lines from the say tool are spoken meanwhile
+        try:
+            shown, spoken, lang = self._agent.ask(text, lambda: self._turn != turn, kind)  # lines from the say tool are spoken meanwhile
+        finally:
+            tools.overlay.hide()  # the screen glow ends with the turn
         if "<quiet>" in spoken:  # heard by the open mic, but not meant for JARVIS
             core.log("mic", "(yeh baat JARVIS se nahi thi: jawab nahi diya)")
             core.emit("state", value="idle")
             return self._quiet.set()
         core.log("jarvis", shown)
+        core.transcript("jarvis", shown)
         core.emit("message", role="jarvis", text=shown)
         self._lines.put((turn, spoken, True))
         self._agent.compact()  # runs while the reply plays
@@ -163,6 +215,7 @@ class Api:
     def _update(self, text):
         """The say tool: a line said out loud while the work goes on."""
         core.log("jarvis", voice.plain(text))
+        core.transcript("jarvis", voice.plain(text))
         core.emit("message", role="jarvis", text=voice.plain(text))
         self._lines.put((self._working, text, False))
 

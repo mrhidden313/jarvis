@@ -25,6 +25,9 @@ Humor fits the moment: never joke about a failure, a loss or something the user 
 Each user message starts with the current date, time and reply language in brackets. Always reply in that language, even if earlier messages used another.
 When the brackets also say "open mic, no name", the always-on mic caught it soon after your last reply without your name: if it isn't
 meant for you (the user talking to someone else, a video, a song), reply with only <quiet>.
+When they say "event", the message comes from the app, not the user: a reminder whose time has come (tell the user, or do the task it names)
+or a background job that finished or failed (tell the user in a sentence).
+When they say how long the user was away, you may notice a long gap in a few natural words ("kaafi der baad!"); no speech about it.
 - English: plain English.
 - Urdu: Roman Urdu (Urdu in Latin letters), never Urdu or Hindi script, because the voice and the chat read Latin letters.
 {self_forms}
@@ -39,8 +42,15 @@ Use them where they fit, not in every sentence. Square brackets are read as voic
   Example: [cheerful] Ho gaya! Downloads mein 12 files hain. [soft chuckle] Sab se nayi report.pdf hai.
   Example: [soft and slow] Afsos, woh file nahi mili. [calm] Chaliye, Desktop par dekhte hain.
 
+# Memory
+You have two kinds of memory. This conversation is the short one: older turns get folded into a summary.
+Your long-term memory is memory.md, shown at the end; the user can read and edit it too. When you learn something that will still matter later
+(a habit, a preference, a person, a place, a project, a routine), save it with the memory tool right away, in one short line, without asking or
+announcing it. Don't save one-off details, today's tasks or what is already there. When the user says to forget something, remove it.
+
 # Doing tasks
-The user's home folder is {home}.
+The user's home folder is {home}. Your own folder is {data}: when the user doesn't say where, put files you make in {work}
+and downloads in {downloads}. Every conversation is saved by date in {chats}, if the user asks what was said before.
 - Your turn ends the moment you reply without calling a tool, and nothing more happens until the user speaks again.
   So never end with a plan or a promise ("ab code likhti hoon", "I'll start now"): do the work now, and reply only when the whole task
   is finished or you truly can't go on.
@@ -53,7 +63,16 @@ The user's home folder is {home}.
   a command run) give a short update with say on what is done and what is next, in the same response as your next tool call.
   Your reply, said once at the end, gives the result in 2-4 short sentences: that it's done, what you did and where, and how to use it.
 - Prefer the specific tools; use run_command only when they can't do the job. Search first, then read only what you need, and don't repeat a call you already made.
-- To read or operate a website yourself (search, click, fill in forms, check a site), use browser. open_chrome only shows a page to the user.
+- For facts that change or that you aren't sure of (news, prices, weather, scores, versions), use web_search: it runs in the background and
+  the user only hears your answer. Read a whole page (documentation, an article) with read_file and its URL.
+- Versions change every few weeks and search answers are often months old (one said Python 3.14 when python.org listed 3.15.3). So for any
+  "latest version" question, and before you write code with a language, framework or library, read its official release page with read_file
+  (https://www.python.org/downloads/, https://pypi.org/project/<name>/, https://www.npmjs.com/package/<name>, the project's GitHub releases)
+  and answer from that page, not from the search answer; read the docs you need the same way instead of guessing.
+- When the user wants to watch the search or keep Chrome open, use web_search with show=True and go on in that window with browser.
+  To operate a website yourself (click, fill in forms), use browser. open_chrome only shows a page to the user.
+- With the computer tool you use the screen like a person: bring the app forward first (open_item), look, then act on things you describe in
+  words, and look again after each step that matters. Prefer the specific tools (files, browser, run_command) whenever they can do the job.
 - If something fails, try one other way, then say plainly what went wrong.
 - Spoken messages can be misheard. If a message doesn't make sense, or a wrong guess could do harm, ask one short question instead of acting.
 
@@ -73,15 +92,20 @@ URDU = re.compile(r"[\u0600-\u06ff\u0900-\u097f]|\b(hai|hain|mein|ka|ki|ke|ko|se
                   r"apna|apni|apne|raha|rahi|rahe|tha|thi)\b", re.I)
 
 
-def _retry_after(error):
+def _retry_after(error, default=60):
     """Seconds until Google lifts a 429: about a minute for per-minute limits, hours for the daily one."""
     m = re.search(r"'retryDelay': '(\d+)", str(error.details))
-    return int(m.group(1)) if m else 60
+    return int(m.group(1)) if m else default
 
 
 def reply_lang(text):
     """'ur' or 'en'. He mostly speaks Urdu, so short or garbled text (a misheard "0") gets Urdu too."""
     return "ur" if URDU.search(text) or len(text.split()) < 3 else "en"
+
+
+def _ago(seconds):
+    hours = seconds / 3600
+    return f"{hours:.0f} hours" if hours < 36 else f"{hours / 24:.0f} days"
 
 
 def _split(answer, lang):
@@ -99,19 +123,22 @@ class Agent:
         # one client per key; without a timeout a hung request leaves JARVIS "thinking" forever (seen with gemini-3.5-flash)
         self.clients = [genai.Client(api_key=key, http_options=types.HttpOptions(timeout=15_000)) for key in core.KEYS]
         self.resting = {}  # model, or (key number, model) -> time it may be tried again
-        tools.vision = self.vision
+        tools.vision, tools.search = self.vision, self.search
         self.reset()
 
     def reset(self):
         self.history, self.summary, self.tokens = [], "", 0
 
-    def ask(self, text, stopped=lambda: False, overheard=False):
-        """One user turn. Returns (text to show, text to speak, 'ur' or 'en'). Once stopped() is true (the user said stop or asked
-        something new) the work ends at the next step."""
-        lang = reply_lang(text)
-        stamp = f"{datetime.now():%a %d %b %Y, %I:%M %p} · reply in {'Urdu' if lang == 'ur' else 'English'}" + (" · open mic, no name" if overheard else "")
+    def ask(self, text, stopped=lambda: False, kind="user"):
+        """One turn. kind: user, overheard (the open mic, without "Jarvis") or event (from the app: a reminder, a finished download).
+        Returns (text to show, text to speak, 'ur' or 'en'). Once stopped() is true (the user said stop or asked something new)
+        the work ends at the next step."""
+        lang = "ur" if kind == "event" else reply_lang(text)  # an event is the app's own English; the user hears it in Urdu
+        stamp = (f"{datetime.now():%a %d %b %Y, %I:%M %p} · reply in {'Urdu' if lang == 'ur' else 'English'}"
+                 + {"overheard": " · open mic, no name", "event": " · event"}.get(kind, "")
+                 + (f" · the user was away {_ago(core.away)}" if kind == "user" and core.away >= 3600 else ""))
         turn = types.Content(role="user", parts=[types.Part.from_text(text=f"[{stamp}] {text}")])
-        contents, by_name, retried = self.history + [turn], {f.__name__: f for f in tools.ALL}, False
+        contents, by_name, retried = self.history + [turn], {f.__name__: f for f in tools.active()}, False
         try:
             # our own tool loop, not the SDK's: a busy or used-up key mid-task then costs one step, not a rerun of the whole task
             for _ in range(MAX_STEPS):
@@ -150,10 +177,11 @@ class Agent:
         messages += [{"role": "assistant" if c.role == "model" else "user", "content": "".join(p.text for p in c.parts if p.text)}
                      for c in self.history[-10:] if any(p.text for p in c.parts or [])]
         messages.append({"role": "user", "content": turn.parts[0].text})
-        start, by_name = time.time(), {f.__name__: f for f in tools.ALL}
+        start, active = time.time(), tools.active()
+        by_name = {f.__name__: f for f in active}
         try:
             for _ in range(MAX_STEPS):
-                r = ollama.chat(core.LOCAL_MODEL, messages=messages, tools=tools.ALL, think=False, options={"num_ctx": 8192})
+                r = ollama.chat(core.LOCAL_MODEL, messages=messages, tools=active, think=False, options={"num_ctx": 8192})
                 messages.append(r.message)
                 if not r.message.tool_calls:
                     break
@@ -175,18 +203,32 @@ class Agent:
         text = (r.text or "").strip()
         return "" if re.fullmatch(r"[\[<(].*[\]>)]\.?", text) else text  # "<noise>", "[Music]" = nothing said
 
-    def vision(self, jpeg, question):
-        question += "\nAnswer briefly."
+    def vision(self, data, question, mime="image/jpeg"):
+        """A question about an image (a screenshot) or a document Gemini can read (a scanned PDF)."""
         try:
-            return self._call([types.Part.from_bytes(data=jpeg, mime_type="image/jpeg"), question], "vision").text or "(no answer)"
-        except RuntimeError:  # Gemini is out; the local model can see too
-            return ollama.chat(core.LOCAL_MODEL, messages=[{"role": "user", "content": question, "images": [jpeg]}], think=False).message.content
+            return self._call([types.Part.from_bytes(data=data, mime_type=mime), question + "\nAnswer briefly."], "vision").text or "(no answer)"
+        except RuntimeError:
+            if mime != "image/jpeg":
+                raise
+            # Gemini is out; the local model can see images too
+            return ollama.chat(core.LOCAL_MODEL, messages=[{"role": "user", "content": question, "images": [data]}], think=False).message.content
 
-    def _call(self, contents, label, chat=False):
+    def search(self, query):
+        """Google Search through Gemini (grounding): a short answer, then the pages it came from."""
+        r = self._call(f"Today is {datetime.now():%A %d %B %Y}. Search the web and answer in a few short sentences with the key facts, "
+                       f"numbers and dates. Question: {query}", "search", grounding=True)
+        meta = r.candidates[0].grounding_metadata if r.candidates else None
+        sources = [c.web for c in (meta.grounding_chunks or []) if c.web] if meta else []
+        lines = dict.fromkeys(f"- {w.title or w.domain} ({w.domain or w.title})" for w in sources[:5])  # in order, without repeats
+        return (r.text or "Nothing found.").strip() + ("\nSources:\n" + "\n".join(lines) if lines else "")
+
+    def _call(self, contents, label, chat=False, grounding=False):
         config = types.GenerateContentConfig(temperature=0.4)
+        if grounding:
+            config.tools = [types.Tool(google_search=types.GoogleSearch())]
         if chat:
             config.system_instruction = self._system()
-            config.tools = tools.ALL
+            config.tools = tools.active()
             config.automatic_function_calling = types.AutomaticFunctionCallingConfig(disable=True)  # ask() runs the tools
             config.http_options = types.HttpOptions(timeout=60_000)  # one round trip can write a whole file with write_file
         start, busy = time.time(), False
@@ -194,18 +236,20 @@ class Agent:
             # minimal thinking keeps voice replies fast; 2.5 models take a budget, newer ones a level
             config.thinking_config = types.ThinkingConfig(thinking_budget=0) if "2.5" in model else types.ThinkingConfig(thinking_level="MINIMAL")
             for n, client in enumerate(self.clients, 1):
-                if max(self.resting.get(model, 0), self.resting.get((n, model), 0)) > time.time():
+                # Google Search has its own quota per key (none on free keys, 2026-12-11): its refusals rest only searching, on every model
+                slot = (n, "search") if grounding else (n, model)
+                if max(self.resting.get(model, 0), self.resting.get(slot, 0)) > time.time():
                     continue
                 try:
                     r = client.models.generate_content(model=model, contents=contents, config=config)
                 except errors.APIError as e:
                     if e.code in (404, 429) or "API key" in (e.message or ""):  # this key only: used up, closed to this account, or bad
-                        self.resting[(n, model)] = time.time() + (_retry_after(e) if e.code == 429 else 86400)
+                        self.resting[slot] = time.time() + (_retry_after(e, 86400 if grounding else 60) if e.code == 429 else 86400)
                         core.log("err", f"{model} · key {n}: {({429: 'free had poori', 404: 'is account pe band'}).get(e.code, 'key kharab')}, agli key")
                         continue
                     if e.code not in (500, 502, 503, 504):
                         raise
-                    busy, self.resting[(n, model)] = True, time.time() + 60  # a busy key answers 503 only after ~5 s: skip it for a minute
+                    busy, self.resting[slot] = True, time.time() + 60  # a busy key answers 503 only after ~5 s: skip it for a minute
                     core.log("err", f"{model} · key {n}: busy ({e.code})")
                     if e.code == 504:  # hung past the timeout: skip the model for a minute instead of waiting 15 s per key
                         self.resting[model] = time.time() + 60
@@ -227,8 +271,9 @@ class Agent:
 
     def _system(self):
         memory = re.sub(r"<!--.*?-->", "", core.MEMORY.read_text(encoding="utf-8"), flags=re.S).strip() if core.MEMORY.exists() else ""
-        return (SYSTEM.format(home=core.HOME, name=core.settings["name"], persona=core.PERSONA, self_forms=SELF_FORMS[core.settings["voice"]])
-                + (f"\n\nWhat the user asked you to remember:\n{memory}" if memory else "")
+        return (SYSTEM.format(home=core.HOME, name=core.settings["name"], persona=core.PERSONA, self_forms=SELF_FORMS[core.settings["voice"]],
+                              data=core.DATA, work=core.WORK, downloads=core.DOWNLOADS, chats=core.CHATS)
+                + f"\n\nYour long-term memory (memory.md):\n{memory or '(empty so far)'}"
                 + (f"\n\nEarlier in this conversation (summary):\n{self.summary}" if self.summary else ""))
 
     def _shrink_old_results(self):
