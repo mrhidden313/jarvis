@@ -14,18 +14,28 @@ class Api:
     def __init__(self):
         self._agent, self._inbox = Agent(), queue.Queue()
         self._ptt = (False, 0)  # latest (pressed, page time in ms) of Space or the mic button
-        self._quiet = threading.Event()  # set while JARVIS is neither thinking nor talking: hands-free may listen
+        self._quiet = threading.Event()  # set while JARVIS is neither working nor talking: hands-free may listen
         self._quiet.set()
         self._followup, self._handsfree_thread = 0, None  # until _followup, hands-free needs no "Jarvis"
-        self._hush, self._voice = threading.Event(), None  # set = stop talking now (Space pressed, or a newer reply)
+        # Lines to speak, in order: updates while JARVIS works (the say tool), then the reply. Each line carries its turn,
+        # and a newer turn (a new message, or Space pressed) silences every older line at once.
+        self._lines, self._turn, self._working = queue.Queue(), 0, 0
+        core.speak = self._update
         threading.Thread(target=self._worker, daemon=True).start()
+        threading.Thread(target=self._speaker, daemon=True).start()
         threading.Thread(target=voice.warm, daemon=True).start()  # the voice's Gemini clients take ~1 s each to make
         if core.settings["handsfree"]:
             self.set("handsfree", True)
 
-    def send(self, text):
+    def send(self, text, overheard=False):
+        self._turn += 1  # a new message silences what JARVIS was saying and ends its task at the next step
+        if voice.is_stop(text):  # "ruko", "bas karo", "stop": nothing new to do
+            core.log("you", text)
+            core.emit("message", role="user", text=text)
+            core.emit("state", value="idle")
+            return
         self._quiet.clear()
-        self._inbox.put(text)
+        self._inbox.put((self._turn, text, overheard))
 
     def ptt(self, down, t):
         """Space or the mic button: held = recording, released = send. t orders a press and release that reach Python out of order."""
@@ -33,7 +43,7 @@ class Api:
             return
         self._ptt = (down, t)
         if down and not core.settings["handsfree"]:
-            self._hush.set()  # talking over JARVIS cuts it off
+            self._turn += 1  # talking over JARVIS cuts off its voice, and its task at the next step
             core.emit("state", value="listening")
             try:
                 text = self._hear(lambda: self._ptt != (True, t), hold=True)
@@ -47,7 +57,7 @@ class Api:
 
     def played(self):
         """The page finished playing a reply."""
-        self._followup = time.time() + 20
+        self._followup = time.time() + 30
         self._quiet.set()
 
     def answer(self, key, ok):
@@ -70,83 +80,116 @@ class Api:
         core.log("ctx", "Nayi baat-cheet shuru")
 
     def _handsfree(self):
-        """Voice mode on: always listening. Speech that says "Jarvis", or any speech within 20 s of a reply, is sent."""
+        """Voice mode on: always listening, also while JARVIS works or talks. When it is quiet, speech that says "Jarvis", or any speech
+        within 30 s of a reply, is sent; while it is busy only "Jarvis ..." (a new order) or a stop word counts, so its own voice can't."""
         # shortcut: every burst of speech costs one Gemini call, even if it isn't for JARVIS; add a local wake word if the quota runs out
         core.log("mic", "Hands-free on: 'Jarvis' keh kar baat karein")
         while core.settings["handsfree"]:
-            self._quiet.wait()
             try:
-                text = self._hear(lambda: not (core.settings["handsfree"] and self._quiet.is_set()), wait=True)
+                text = self._hear(lambda: not core.settings["handsfree"], wait=True)
             except Exception as e:  # mic unplugged or Gemini out: say so, wait, try again
                 core.log("err", f"Awaz: {e}")
                 core.emit("state", value="idle")
                 time.sleep(3)
                 continue
-            if text and (voice.WAKE.search(text) or time.time() < self._followup):
-                self.send(text)
+            busy, named = not self._quiet.is_set(), voice.WAKE.search(text)
+            if text and (named or voice.is_stop(text) or (not busy and time.time() < self._followup)):
+                self.send(text, overheard=not named)
+            elif text and busy:
+                core.log("mic", f"(kaam ke dauran 'Jarvis' ya 'ruko' nahi kaha, chhod diya) {text}")
             elif text:
                 core.log("mic", f"(Jarvis nahi kaha, chhod diya) {text}")
+                core.emit("hearing", text='(yeh baat chhod di: "Jarvis" keh kar bolein)')  # so it doesn't look like JARVIS didn't hear
                 core.emit("state", value="idle")
         core.log("mic", "Hands-free off: Space daba kar bolein")
 
     def _hear(self, stopped, hold=False, wait=False):
-        """Record until stopped() or quiet, then Gemini writes it down; returns the text, or '' when nothing was said."""
-        pcm = voice.record(stopped, hold=hold, wait=wait)
+        """Record until stopped() or quiet; the words stream to Gemini while they are spoken and show under the robot.
+        Returns the text, or '' when nothing was said."""
+        ears = []
+
+        def speech(pcm):  # from the first word on: the live line opens then, not for silence
+            if not ears:
+                ears.append(voice.Ears(lambda words: core.emit("hearing", text=words)))
+            ears[0].feed(pcm)
+
+        pcm = voice.record(stopped, hold=hold, wait=wait, speech=speech)
         if not pcm:
+            if ears:
+                ears[0].feed(None)  # too short to be speech: close the line
             return ""
-        core.emit("state", value="thinking")
+        if hold or self._quiet.is_set():  # while JARVIS talks or works its state stays on the robot
+            core.emit("state", value="thinking")
         start, audio = time.time(), voice.wav(pcm)
         # the last 20 recordings, to hear what Gemini got when a transcript comes out wrong
         HEARD.mkdir(exist_ok=True)
         for old in sorted(HEARD.glob("*.wav"))[:-19]:
             old.unlink()
         (HEARD / f"{time.strftime('%Y%m%d-%H%M%S')}.wav").write_bytes(audio)
-        text = self._agent.transcribe(audio)
-        core.log("mic", f"{len(pcm) / 32000:.1f}s awaz (peak {voice.peak(pcm)}) → {time.time() - start:.1f}s: {text or '(kuch samajh nahi aaya)'}")
+        try:
+            text, how = ears[0].finish(), "live"
+        except Exception as e:  # every key out of live listening: the whole recording goes the batch way
+            core.log("err", f"Live sunna: {e}")
+            text, how = self._agent.transcribe(audio), "batch"
+        core.log("mic", f"{len(pcm) / 32000:.1f}s awaz (peak {voice.peak(pcm)}) → {how} {time.time() - start:.1f}s: {text or '(kuch samajh nahi aaya)'}")
         return text
 
     def _worker(self):
         while True:
-            text = self._inbox.get()
+            turn, text, overheard = self._inbox.get()
             try:
-                self._reply(text)
+                self._reply(turn, text, overheard)
             except Exception as e:
                 core.log("err", f"{type(e).__name__}: {e}")
                 core.emit("message", role="jarvis", text=str(e)[:300])  # failures show in the chat too, not only in the logs
                 core.emit("state", value="idle")
                 self._quiet.set()
 
-    def _reply(self, text):
+    def _reply(self, turn, text, overheard=False):
+        self._working = turn
         core.log("you", text)
         core.emit("message", role="user", text=text)
         core.emit("state", value="thinking")
-        shown, spoken, lang = self._agent.ask(text)
+        shown, spoken, lang = self._agent.ask(text, lambda: self._turn != turn, overheard)  # lines from the say tool are spoken meanwhile
+        if "<quiet>" in spoken:  # heard by the open mic, but not meant for JARVIS
+            core.log("mic", "(yeh baat JARVIS se nahi thi: jawab nahi diya)")
+            core.emit("state", value="idle")
+            return self._quiet.set()
         core.log("jarvis", shown)
         core.emit("message", role="jarvis", text=shown)
-        self._hush.set()  # a reply still playing stops for the new one
-        if self._voice:
-            self._voice.join()
-        self._hush.clear()
-        self._voice = threading.Thread(target=self._speak, args=(spoken,), daemon=True)
-        self._voice.start()
+        self._lines.put((turn, spoken, True))
         self._agent.compact()  # runs while the reply plays
 
-    def _speak(self, spoken):
-        start = time.time()
-        try:
-            model = voice.say(spoken, core.settings["voice"], self._hush.is_set, lambda: core.emit("state", value="speaking"))
-        except Exception as e:  # every key out of voice requests, or offline: the Edge voice, played by the page
-            core.log("err", f"Gemini awaaz: {e}")
-            name = core.VOICES[core.settings["voice"]]["en"]  # the reply is in Latin letters, which the Urdu Edge voice can't read
-            audio = voice.speak(voice.plain(spoken), name)
-            core.log("tts", f"{name} · {len(audio) // 1024} KB")
-            core.emit("speak", audio=base64.b64encode(audio).decode())  # the page calls played() when it ends
-            return
-        core.log("tts", f"{model} · {voice.VOICE[core.settings['voice']]} · {time.time() - start:.1f}s")
-        if not self._hush.is_set():  # cut off: whoever cut it (Space, a newer reply) sets the state
-            core.emit("state", value="idle")
-            self.played()
+    def _update(self, text):
+        """The say tool: a line said out loud while the work goes on."""
+        core.log("jarvis", voice.plain(text))
+        core.emit("message", role="jarvis", text=voice.plain(text))
+        self._lines.put((self._working, text, False))
 
+    def _speaker(self):
+        """Speaks the queued lines one after another, in Stonic's voice."""
+        while True:
+            turn, text, final = self._lines.get()
+            current = lambda: turn == self._turn
+            if current():
+                start = time.time()
+                try:
+                    model = voice.say(text, core.settings["voice"], lambda: not current(), lambda: core.emit("state", value="speaking"))
+                    core.log("tts", f"{model} · {voice.VOICE[core.settings['voice']]} · {time.time() - start:.1f}s")
+                except Exception as e:
+                    core.log("err", f"Gemini awaaz: {e}")
+                    if final and current():  # every key out of voice requests, or offline: the Edge voice, played by the page
+                        name = core.VOICES[core.settings["voice"]]["en"]  # the reply is in Latin letters, which the Urdu Edge voice can't read
+                        audio = voice.speak(voice.plain(text), name)
+                        core.log("tts", f"{name} · {len(audio) // 1024} KB")
+                        core.emit("speak", audio=base64.b64encode(audio).decode())  # the page calls played() when it ends
+                        continue
+            if final and self._inbox.empty() and self._working == turn:  # nothing newer to work on: hands-free may listen again
+                if current():
+                    core.emit("state", value="idle")
+                self.played()
+            elif current() and not final:
+                core.emit("state", value="thinking")  # the work goes on
 
 if __name__ == "__main__":
     if not core.KEYS:

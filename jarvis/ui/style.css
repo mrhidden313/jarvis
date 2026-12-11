@@ -27,17 +27,18 @@ body.nochat #show-chat { display: block; }
 main { position: relative; display: grid; grid-template-rows: 1fr 1fr; min-width: 0; min-height: 0; }
 .stage { display: grid; place-content: center; justify-items: center; gap: 14px; border-bottom: 1px solid var(--line);
   background: radial-gradient(circle at 50% 45%, #1c1511, var(--bg) 65%); }
-#avatar { width: 220px; image-rendering: pixelated; filter: drop-shadow(0 0 18px rgb(217 119 87 / .35)); animation: float 4s ease-in-out infinite; transition: filter .3s; }
+/* --level (0-1) is the loudness of the voice JARVIS hears or speaks, so the robot glows and swells with it */
+#avatar { width: 220px; image-rendering: pixelated; animation: float 4s ease-in-out infinite; scale: calc(1 + var(--level, 0) * .14);
+  filter: drop-shadow(0 0 calc(18px + var(--level, 0) * 50px) rgb(217 119 87 / calc(.35 + var(--level, 0) * .6))); transition: scale .1s linear, filter .1s linear; }
 #status { margin: 0; color: var(--muted); letter-spacing: 1px; }
 #live { margin: 0; max-width: min(720px, 90%); min-height: 3.2em; text-align: center; font-size: 18px; line-height: 1.6;
   display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 #live.user { color: var(--listen); }
-body[data-state=listening] #avatar { filter: drop-shadow(0 0 30px rgb(76 201 240 / .85)); }
+body[data-state=listening] #avatar { filter: drop-shadow(0 0 calc(24px + var(--level, 0) * 50px) rgb(76 201 240 / .9)); }
 body[data-state=listening] #status { color: var(--listen); }
 body[data-state=thinking] #avatar { animation-duration: 1s; }
-body[data-state=speaking] #avatar { animation: talk .3s ease-in-out infinite alternate; }
+body[data-state=speaking] #avatar { animation-duration: 2s; }
 @keyframes float { 50% { transform: translateY(-8px); } }
-@keyframes talk { to { transform: translateY(-4px) scale(1.04); } }
 
 .term { display: flex; flex-direction: column; min-height: 0; background: #07090d; }
 .term-bar { padding: 6px 14px; font-size: 11px; letter-spacing: 1.5px; text-transform: uppercase; color: var(--muted); border-bottom: 1px solid var(--line); }

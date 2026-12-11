@@ -21,6 +21,9 @@ COMPACT_AT = 16_000  # prompt tokens; past this, older turns get summarized
 VOICES = {"male": {"ur": "ur-PK-AsadNeural", "en": "en-GB-RyanNeural"},
           "female": {"ur": "ur-PK-UzmaNeural", "en": "en-GB-SoniaNeural"}}
 
+LOG = ROOT / "jarvis.log"  # the same lines as the Live logs panel, kept to find out later what went wrong (git ignores it)
+if LOG.exists() and LOG.stat().st_size > 2_000_000:
+    LOG.replace(LOG.with_suffix(".old.log"))
 SETTINGS = ROOT / "settings.json"
 # mode: when to ask before acting. all = everything, risky = deleting/changing/buying only, none = never
 settings = {"voice": "male", "mode": "risky", "handsfree": False, "name": os.environ.get("USERNAME", "")} | (json.loads(SETTINGS.read_text()) if SETTINGS.exists() else {})
@@ -45,7 +48,14 @@ def attach(sink):
 
 
 def log(kind, msg):
-    emit("log", t=time.strftime("%H:%M:%S"), kind=kind, msg=msg)
+    t = time.strftime("%H:%M:%S")
+    emit("log", t=t, kind=kind, msg=msg)
+    with LOG.open("a", encoding="utf-8") as f:
+        f.write(f"{time.strftime('%Y-%m-%d')} {t} {kind:6} {msg}\n")
+
+
+def speak(text):
+    """Say a line out loud now, while the work goes on; main.py puts JARVIS's voice here."""
 
 
 def confirm(command):

@@ -57,7 +57,7 @@ def tool(fn):
     """Show every call and its result in the live log; errors go back to Gemini as text so it can react."""
     @functools.wraps(fn)
     def run(*args, **kwargs):
-        core.log("tool", f"{fn.__name__}({', '.join(f'{k}={v!r}' for k, v in kwargs.items())})")
+        core.log("tool", f"{fn.__name__}({', '.join(f'{k}={repr(v)[:100]}' for k, v in kwargs.items())})")  # a whole file's content would flood the log
         start = time.time()
         try:
             out = fn(*args, **kwargs)
@@ -91,6 +91,17 @@ def read_file(file: str, start_line: int = 1) -> str:
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     part = lines[start - 1:start + 149]
     return clip("\n".join(part)) + f"\n[lines {start}-{start + len(part) - 1} of {len(lines)}]"
+
+
+@tool
+def write_file(file: str, content: str) -> str:
+    """Create or overwrite a text file (code, notes, config, html) with exactly this content; missing folders are made. Build projects file by file with it."""
+    path = resolve(file)
+    if not core.allowed(f"{'Overwrite' if path.exists() else 'Create'} {path} ({len(content.splitlines())} lines)", risky=path.exists()):
+        return NO
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return f"Wrote {len(content.splitlines())} lines to {path}."
 
 
 @tool
@@ -135,16 +146,25 @@ def screenshot(question: str = "What is on the screen?") -> str:
     return vision(jpeg.getvalue(), question)
 
 
+COMMAND_WAIT = 120  # seconds
+
+
 @tool
 def run_command(command: str) -> str:
-    """Run a PowerShell command on the user's Windows PC. Use it only when the other tools can't do the job (system info, processes, network, moving or deleting files, installing); the user may be asked to approve it first."""
+    """Run a PowerShell command on the user's Windows PC. Use it only when the other tools can't do the job (system info, processes, network, moving or deleting files, installing, running code); the user may be asked to approve it first.
+    It waits until the command finishes (at most 2 minutes), so start anything that keeps running, such as an app, a script with a window
+    or a server, with Start-Process (for example Start-Process python 'app.py'): it then runs on its own and you can go on."""
     if not core.allowed(command, risky=not read_only(command)):
         return NO
     script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $ProgressPreference = 'SilentlyContinue'\n" + command
-    p = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],  # not -EncodedCommand: that turns errors into CLIXML
-                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, cwd=core.HOME,
-                       creationflags=subprocess.CREATE_NO_WINDOW)
-    return clip((p.stdout + p.stderr).strip() or f"(no output, exit code {p.returncode})")
+    p = subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],  # not -EncodedCommand: that turns errors into CLIXML
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", cwd=core.HOME,
+                         creationflags=subprocess.CREATE_NO_WINDOW)
+    try:
+        out = p.communicate(timeout=COMMAND_WAIT)[0]
+    except subprocess.TimeoutExpired:  # an app window it opened holds the output pipe: stop waiting, but leave the app open
+        return f"Still running after {COMMAND_WAIT} s, left running (an app window or a server?). If it should have finished, it may be stuck."
+    return clip(out.strip() or f"(no output, exit code {p.returncode})")
 
 
 _playwright = _page = None
@@ -227,4 +247,12 @@ def browser(action: str, target: str = "", text: str = "", enter: bool = False) 
     return _read(page)
 
 
-ALL = [list_folder, read_file, find_files, open_item, open_chrome, screenshot, run_command, browser]
+@tool
+def say(message: str) -> str:
+    """Say something to the user out loud right away while you keep working: your plan when a task starts, or a short update after a big step.
+    Put it in the same response as your next tool call so it costs no time. Not for your final answer."""
+    core.speak(message)
+    return "Said. Keep working."
+
+
+ALL = [list_folder, read_file, write_file, find_files, open_item, open_chrome, screenshot, run_command, browser, say]

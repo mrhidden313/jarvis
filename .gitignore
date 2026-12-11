@@ -6,3 +6,6 @@ memory.md
 .chrome-jarvis/
 heard/
 refrences jarvis/
+jarvis.log
+jarvis.old.log
+.voice-rest.json
