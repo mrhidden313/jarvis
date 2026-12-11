@@ -1,6 +1,6 @@
 # JARVIS v2 — Plan
 
-> **Status (2026-12-10):** v2.0 ban gaya aur test ho gaya — `test_jarvis.py` (offline + `--live`) pass.
+> **Status (2026-12-11):** v2.2: Stonic AI jaisi awaaz (Gemini 3.8 TTS), developer persona, captcha handling, naya chat panel. v2.1: Settings (3 command modes), voice mode (hands-free / push-to-talk), browser tool, local model fallback. `test_jarvis.py` (offline + `--live`) pass.
 > **Chalana:** `RUN.bat` pe double-click (ya `.venv\Scripts\python main.py`).
 > **Jagah:** `Documents\jarvis` · GitHub: `mrhidden313/jarvis` (sirf v2)
 > **Purana version (v1):** `Documents\jarvis 2\version 1\` — poori git history ke saath, sirf reference
@@ -19,43 +19,80 @@ Naya tool sirf tab aayega jab asal mein zaroorat pade.
 
 ---
 
-## 2. Tools — sirf 7
+## 2. Tools — 8
 
 | # | Tool | Kaam | Hifazat |
 |---|------|------|---------|
-| 1 | `run_command` | PowerShell command | **Har** command pehle window mein dikhegi, **Haan** pe hi chalegi |
+| 1 | `run_command` | PowerShell command | Command mode ke mutabiq (neeche) |
 | 2 | `list_folder` | Folder mein kya hai (size, tareekh) | Sirf parhna |
 | 3 | `read_file` | Text file, 150 lines ek dafa | Sirf parhna; 20 MB se bari nahi |
 | 4 | `find_files` | Naam se dhoondna (10 s / 50 nateejay tak) | Sirf parhna |
-| 5 | `open_item` | File, folder ya app kholna | .exe/.bat/.ps1 jaisi chalne wali file pe confirm |
-| 6 | `open_chrome` | Chrome mein link ya Google search | — |
+| 5 | `open_item` | File, folder ya app kholna | .exe/.bat/.ps1 jaisi chalne wali file pe poochta hai ("Kabhi mat poochho" ke ilawa) |
+| 6 | `open_chrome` | Aap ke apne Chrome mein link ya Google search (aap ke dekhne ke liye) | — |
 | 7 | `screenshot` | Screen dekh kar sawal ka jawab | Tasveer history mein nahi jaati |
+| 8 | `browser` | JARVIS ka apna Chrome (Playwright): open, read, click, type, screenshot, scroll, back | Send/Buy/Delete/Post jaise button pe poochta hai |
 
 Waqt/tareekh ke liye tool nahi — har message ke sath khud jaati hai.
+
+**Command modes (⚙ Settings):**
+
+| Mode | Kab poochta hai |
+|------|-----------------|
+| Har kaam pe poochho | Har command, har chalne wali file, browser ka har click/type |
+| Sirf khatarnak pe (default) | Sirf woh command jo kuch badle (delete, likhna, band karna, install…); `Get-*`, `dir`, `ipconfig` jaisi sirf dekhne wali seedhi chalti hain. Shak ho to poochta hai |
+| Kabhi mat poochho | Kabhi nahi |
+
+**Browser:** alag profile (`.chrome-jarvis/`) — ek dafa claude.ai waghaira pe login karo, yaad rahega. Web page ka text "maloomat" hai, hukm nahi (prompt injection se bachao).
 
 ---
 
 ## 3. Kaise kaam karta hai
 
 ```
-Mic ──► Gemini: awaz → Roman Urdu text   (likha hua message ye qadam chhor deta hai)
+Mic ──► Gemini: awaz → Roman Urdu / English text, bolna khatam hone ke baad   (likha hua message ye qadam chhor deta hai)
             │
             ▼
 Code: zuban ka faisla (Urdu alfaaz ya script → Urdu, warna English)
             │
             ▼
-Gemini agent ── tool chahiye? ──► tool ──► result wapas (max 8 round)
+Gemini agent ── tool chahiye? ──► tool ──► result wapas (max 20 tool calls)
+            │   sab keys khatam → local qwen3.5:4b (Ollama), wahi tools
+            ▼
+Jawab: Roman Urdu ya English, [tone] aur [sound] marks ke saath (chat mein marks nahi dikhte)
             │
             ▼
-Jawab: Roman Urdu (screen) + <ur>اردو</ur> (awaz)   ya   English
-            │
-            ▼
-Edge TTS (Asad/Uzma Urdu · Ryan/Sonia English) ──► speaker
+Gemini 3.8 TTS streaming (Aoede female · Charon male) ──► speaker
+   har key khatam → gemini-3.8-live → Edge TTS
 ```
 
-- **Model:** `gemini-2.5-flash`, thinking off (~1 s/call). **Fallback:** `gemini-3.5-flash-lite`.
-- **Fallback kab:** 500/503 (ek retry ke baad), 429 (free limit), 404 (model band), 504 (15 s timeout).
-- **Free tier:** har model ki per-minute/per-day limit hai; ek voice turn = 2–3 calls.
+- **Models (is tarteeb se):** `gemini-3.5-flash-lite` → `gemini-2.5-flash` (sirf key 1; naye accounts pe band) → `gemini-3.6-flash`. Badalna ho to `.env` mein `GEMINI_MODELS`.
+- **5 keys** (`GEMINI_API_KEY`, `GEMINI_API_KEY_2` … `_5`, alag accounts):
+  429 (had poori) ya 404 (is account pe band) → wo key aaram karti hai, agli key; 503 (busy) → agli key; 504 (15 s atka) → agla model.
+- **Free tier:** har account, har model: **500 calls/din** + per-minute had. Ek voice turn = 2–3 calls.
+
+**Kya aap ke PC pe hota hai, kya cloud pe:**
+
+| Kaam | Kahan | Gemini quota lagta hai? |
+|------|-------|------------------------|
+| Mic se record, awaz bajana | Aap ka PC | Nahi |
+| Awaz → text (STT) | Gemini (cloud), ~2 s | Haan, 1 call (hands-free mein har jumla, chahe JARVIS ke liye na ho) |
+| Sochna, tool chunna | Gemini (cloud); keys khatam → qwen3.5:4b aap ke GPU pe | Haan / local pe nahi |
+| Tools (files, terminal, Chrome) | Aap ka PC | Nahi |
+| Screenshot samajhna | Gemini (cloud); khatam → qwen3.5:4b (dekh bhi sakta hai) | Haan / local pe nahi |
+| Text → awaz (TTS) | Gemini 3.8 TTS (cloud, streaming, pehli awaz ~1 s); fallback Edge (free, key nahi) | Haan, alag TTS quota: 3 requests/minute har key har model |
+
+**Voice mode (⚙ Settings):**
+- **Band (default):** Space (ya 🎤) daba kar rakho, bolo, chhod do → bhej deta hai. Likha hua jumla robot ke neeche dikhta hai.
+- **Hands-free:** hamesha sunta hai; jis baat mein "Jarvis" ho woh bhejta hai. Jawab ke baad 20 s tak "Jarvis" kehna zaroori nahi. Jab JARVIS soch/bol raha ho to nahi sunta (apni awaz na pakde).
+- Chrome ka speech recognition aazmaya: WebView2 mein `not-allowed`, Chrome app window mein bina nateeje band.
+- Whisper small (GPU) aazmaya aur hataya (2026-12-11): user ki asli Urdu awaz pe kisi aur zuban jaisa likhta tha. Gemini STT Urdu ko sahi Roman Urdu mein likhta hai.
+- Live models sirf API version `v1alpha` par dikhte hain (`gemini-3.8-live`, `gemini-3.5-transcribe-live`); v1beta par chhupe the, is liye pehle "nahi hain" likha tha.
+- Pehle asli istemal mein Gemini ne "0", "baramulla", "is a murgi ka ahsaas dilao" likha.
+- **Sabaq (2026-12-11):** STT prompt mein mauzu ke alfaaz (Chrome, WhatsApp…) aur misaal jumla daala to Gemini ne **shor mein se wahi jumle ghar diye** ("Jarvis mera Downloads folder kholo") aur JARVIS ne un pe amal kiya. Wapas v2.0 wala saada prompt; `<noise>` / `[Music]` = kuch nahi suna. STT prompt mein kabhi misaal ya mauzu ke alfaaz nahi.
+- Aakhri 20 recordings `heard/` mein + log mein `peak`: saaf awaz ~10000, kamzor ~4000 (ghalat likha), ~800 = shor.
+- Chhota/ajeeb text → Urdu jawab. Agent khud poora kaam kare (20 tool calls tak, "let me know" nahi), lekin samajh na aaye ya ghalat andaze se nuqsan ho sakta ho to poochhe.
+
+**GPU (GTX 1660 Super, 6 GB):** qwen3.5:4b 3.4 GB sirf jab Gemini khatam ho (5 min baad Ollama khud utaar deta hai).
 
 ---
 
@@ -75,16 +112,20 @@ Edge TTS (Asad/Uzma Urdu · Ryan/Sonia English) ──► speaker
 ```
 ┌──────────┬───────────────────────────┬────────────────┐
 │ JARVIS   │         [ robot ]         │ Chat           │
-│ Awaz     │      Sun raha hoon…       │                │
-│ [M] [F]  ├───────────────────────────┤                │
-│ Tools(7) │ LIVE LOGS                 │                │
-│          │ 10:41 you  Downloads…     │                │
-│ [Nayi    │ 10:41 tool list_folder…   │                │
-│  baat]   │ 10:41 llm  chat · 1.1s …  │ [likhein][🎤][➤]│
+│[Settings]│      Sun raha hoon…       │                │
+│ Tools(8) │  "jaarvis, waqt kya hai"  │                │
+│          ├───────────────────────────┤                │
+│          │ LIVE LOGS                 │                │
+│ [Chat    │ 10:41 tool list_folder…   │                │
+│ chhupao] │ 10:41 llm  chat · 1.1s …  │                │
+│ [Nayi    │                           │                │
+│  baat]   │                           │ [likhein][🎤][➤]│
 └──────────┴───────────────────────────┴────────────────┘
 ```
 
 - **Robot:** `jarvis/ui/avatar.png` — koi bhi PNG rakh do (larki ki tasveer bhi).
+- **Subtitle:** robot ke neeche — aap bolte hue (neela) aur JARVIS ka jawab.
+- **Chat chhupao:** sirf robot + logs; yaad rehta hai.
 - **Logs:** aap ne kya kaha, kya bheja, kaunsa tool, kitne tokens/second, errors.
 - **Status:** Ready · Sun raha hoon · Soch raha hoon · Bol raha hoon.
 
@@ -97,18 +138,20 @@ jarvis/
 ├── RUN.bat              # double-click se start
 ├── main.py              # window, UI ka bridge, worker thread
 ├── jarvis/
-│   ├── core.py          # .env, settings, UI events, confirm
-│   ├── agent.py         # Gemini agent, context, STT, vision
-│   ├── tools.py         # 7 tools
-│   ├── voice.py         # mic + Edge TTS
+│   ├── core.py          # .env, settings, UI events, confirm + command mode
+│   ├── agent.py         # Gemini agent, local fallback, context, vision
+│   ├── tools.py         # 8 tools + read-only command check
+│   ├── voice.py         # mic + Gemini TTS (Stonic jaisi awaz), Edge fallback
 │   └── ui/              # index.html, style.css, app.js, avatar.png
 ├── memory.md            # aap ki yaadein (git mein nahi)
+├── persona.md           # developer (Mr. Farman) ki maloomat; JARVIS sirf poochhne par parhta hai
 ├── test_jarvis.py       # offline; --live = Gemini + TTS bhi
 ├── .env                 # GEMINI_API_KEY — git mein kabhi nahi
 └── requirements.txt
 ```
 
-**Packages (5):** `google-genai` · `edge-tts` · `sounddevice` · `pywebview` · `pillow` — `.venv` 99 MB (v1: 1.6 GB).
+**Packages:** `google-genai` · `edge-tts` · `sounddevice` · `pywebview` · `pillow` · `playwright` · `ollama`.
+**Bahar:** Ollama (winget) + `qwen3.5:4b` (3.4 GB, C: SSD pe — E: HDD pe load ~40 s hota). Browser: aap ka installed Chrome (`channel="chrome"`, alag download nahi).
 
 ---
 
@@ -116,7 +159,7 @@ jarvis/
 
 - Memory: abhi `memory.md` khud likhni hai; baad mein "ye yaad rakho" wala tool.
 - Cron / scheduled kaam.
-- Wake word ("Hey Jarvis"), hotkey.
+- Global hotkey (abhi Space sirf jab JARVIS window samne ho).
 - Naye tools — ek ek kar ke, har ek ka test.
 
 ---
@@ -147,10 +190,14 @@ jarvis/
 
 ## 10. Faisle
 
-- [x] Zuban: Roman Urdu likhe + Urdu bole; English mein bolo to English.
-- [x] Awaz: Male default (Asad / Ryan), Female (Uzma / Sonia) — window se badlo.
-- [x] Terminal: har command pe confirm. Baad mein chahein to sirf khatarnak pe.
-- [x] Right sidebar = chat.
+- [x] Zuban: Roman Urdu mein likhe aur bole; English mein bolo to English.
+- [x] Awaz: Gemini 3.8 TTS, Stonic AI wali (2026-12-11): Male Charon, Female Aoede; Edge sirf fallback. Urdu grammar awaz ke hisaab se (karta / karti).
+- [x] Terminal: Settings mein 3 modes; default "sirf khatarnak pe" (2026-12-11).
+- [x] STT: Gemini (2026-12-11). Chrome nahi chala; Whisper user ki Urdu pe bekaar tha, user ne hatwaya.
+- [x] Local model: sirf ek — `qwen3.5:4b` (tools + vision, 6 GB GPU mein poora).
+- [x] Right sidebar = chat: upar ＋ nayi baat-cheet, ✕ chhupao. Left ke neeche user ka naam (Settings, warna PC ka naam).
+- [x] Persona: har prompt mein sirf "Mr. Farman ne banaya"; baaki `persona.md` sirf poochhne par.
+- [x] Browser: Chrome hi (Stonic ke paas web automation ka browser hai hi nahi). Automation ke nishaan band; captcha aaye to user hal kare, JARVIS intezaar kar ke aage chale. Phir bhi masla ho to Camoufox.
 - [x] GitHub: isi repo (`mrhidden313/jarvis`) mein; v1 wahan se history samet hataya (2026-12-10).
 
 ---
@@ -167,7 +214,17 @@ jarvis/
 | Zuban: 16 turn Urdu/English adal-badal | 16/16 sahi (faisla code karta hai) |
 | Urdu TTS → Gemini STT | "Jarvis, kya waqt hua hai?" ✓ |
 | Mic (HP DHE-8008U), kamre ka shor | RMS 0–70; bolne ki had 300 |
-| Free tier | 3.5-flash-lite: 15 calls/minute; had pe 429 → doosra model |
+| Free tier | har model: 15 calls/minute aur 500 calls/din; had pe 429 → agli key/model |
+| Keys 2–5 (naye accounts) | `gemini-2.5-flash` = 404 "no longer available to new users"; Google `gemini-3.5-flash-lite` batata hai |
+| gemini-3.5-flash-lite (primary) | zuban 16/16 sahi; aam taur pe 0.6–4 s, Google pe load ho to 8–20 s |
+| gemini-3.6-flash | chalta hai, lekin aksar 503/504 — teesre number pe |
+| Whisper small, CPU (int8) | 4 s awaz → 6 s — live ke liye bohat slow |
+| Whisper small, GPU (int8_float16) | 4.6 s awaz → 0.28 s; computer ki awaz pe theek, user ki asli Urdu pe ghalat → hataya |
+| Gemini STT (dobara, 2026-12-11) | Urdu TTS → "Jarvis mere downloads folder mein sabse nayi file kaun si hai?" ✓ · English ✓ |
+| qwen3.5:4b (Ollama 0.40, 100% GPU) | tool step ~1.5 s, ~50 tok/s; pehla load ~25 s; Urdu + `<ur>` theek |
+| Chrome speech recognition | WebView2: `not-allowed`; Chrome `--app`: awaz pahunchi, nateeja khali |
+| Browser tool | read / type / click by number ✓; "Delete account" pe poocha ✓ |
+| C: safai (2026-12-11) | 13.2 GB: TEMP (7.8 GB hyperframes cache), npm `_cacache` 4.6 GB, pip cache, CrashDumps |
 
 **Edge TTS awazen (free):**
 - Urdu: Asad (M) · Uzma (F)

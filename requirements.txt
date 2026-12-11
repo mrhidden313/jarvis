@@ -3,3 +3,5 @@ edge-tts
 sounddevice
 pywebview
 pillow
+playwright
+ollama

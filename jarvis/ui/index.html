@@ -8,21 +8,20 @@
 <body data-state="idle">
   <aside class="side left">
     <h1>JARVIS</h1>
-    <section>
-      <h2>Awaz</h2>
-      <div class="seg" id="voice"><button data-v="male">Male</button><button data-v="female">Female</button></div>
-    </section>
+    <button id="open-settings" class="ghost">⚙ Settings</button>
     <section class="tools">
       <h2>Tools</h2>
       <ul id="tools"></ul>
     </section>
-    <button id="reset" class="ghost">Nayi baat-cheet</button>
+    <div class="user"><span id="user-initial" aria-hidden="true"></span><span id="user-name"></span></div>
   </aside>
 
   <main>
+    <button id="show-chat" class="icon" title="Chat dikhao" aria-label="Chat dikhao">💬</button>
     <div class="stage">
       <img id="avatar" src="avatar.png" alt="JARVIS robot">
       <p id="status" aria-live="polite">Ready</p>
+      <p id="live"></p>
     </div>
     <div class="term">
       <div class="term-bar">Live logs</div>
@@ -31,19 +30,50 @@
   </main>
 
   <aside class="side right">
+    <div class="chat-bar">
+      <span>Chat</span>
+      <button id="reset" class="icon" title="Nayi baat-cheet" aria-label="Nayi baat-cheet">＋</button>
+      <button id="toggle-chat" class="icon" title="Chat chhupao" aria-label="Chat chhupao">✕</button>
+    </div>
     <div id="chat"></div>
     <form id="ask">
       <input id="text" placeholder="Yahan likhein…" autocomplete="off" aria-label="Message">
-      <button type="button" id="mic" aria-label="Mic">🎤</button>
+      <button type="button" id="mic" aria-label="Daba kar rakhein aur bolein" title="Daba kar rakhein aur bolein (ya Space)">🎤</button>
       <button aria-label="Send">➤</button>
     </form>
   </aside>
 
   <dialog id="confirm">
     <form method="dialog">
-      <p>Ye chalaun?</p>
+      <p>Ye karun?</p>
       <pre id="cmd"></pre>
       <div class="row"><button value="no" class="ghost">Nahi</button><button value="yes">Haan</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="settings">
+    <form method="dialog">
+      <fieldset>
+        <legend>Aap ka naam</legend>
+        <input name="name" autocomplete="off" aria-label="Aap ka naam">
+      </fieldset>
+      <fieldset>
+        <legend>Kaam se pehle poochhna</legend>
+        <label><input type="radio" name="mode" value="all"> Har kaam pe poochho</label>
+        <label><input type="radio" name="mode" value="risky"> Sirf khatarnak kaam pe (delete, badalna, kharidna)</label>
+        <label><input type="radio" name="mode" value="none"> Kabhi mat poochho (poori ijazat)</label>
+      </fieldset>
+      <fieldset>
+        <legend>Awaz</legend>
+        <label><input type="radio" name="voice" value="male"> Male</label>
+        <label><input type="radio" name="voice" value="female"> Female</label>
+      </fieldset>
+      <fieldset>
+        <legend>Voice mode</legend>
+        <label><input type="checkbox" name="handsfree"> Hands-free: hamesha sunta rahe, "Jarvis" keh kar bolein</label>
+        <small>Band ho to Space ya 🎤 daba kar rakhein, bolein, phir chhod dein.</small>
+      </fieldset>
+      <div class="row"><button>Theek hai</button></div>
     </form>
   </dialog>
   <script src="app.js"></script>
