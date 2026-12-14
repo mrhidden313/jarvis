@@ -1,4 +1,5 @@
 google-genai
+google-antigravity==0.1.24
 edge-tts
 sounddevice
 pywebview

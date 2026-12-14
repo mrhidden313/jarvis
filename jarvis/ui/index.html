@@ -60,6 +60,7 @@
       <nav class="tabs" role="tablist" aria-label="Settings ke hisse">
         <button role="tab" data-tab="general" aria-selected="true">⚙️ Aam</button>
         <button role="tab" data-tab="features" aria-selected="false">✨ Features</button>
+        <button role="tab" data-tab="worker" aria-selected="false">🤖 Antigravity</button>
         <button role="tab" data-tab="memory" aria-selected="false">🧠 Memory</button>
         <button role="tab" data-tab="reminders" aria-selected="false">⏰ Reminders</button>
         <button role="tab" data-tab="safety" aria-selected="false">🛡️ Hifazat</button>
@@ -93,19 +94,21 @@
                 <div><b>Yaad rakhna</b><small>Baat-cheet se aap ki aadatein, pasand aur zaroori baatein khud yaad rakhta hai</small></div>
                 <label class="switch"><input type="checkbox" name="memory" aria-label="Yaad rakhna"><span></span></label></div>
               <details><summary>Tafseel</summary><ul>
-                <li>Misaal: "Yaad rakhna main chai bina cheeni peeta hoon", "Bhool jao ke main Lahore mein hoon".</li>
+                <li>Aap khud bhi kisi baat ko yaad rakhne ya bhoolne ka keh sakte hain.</li>
                 <li>Sirf lambe arse ki baatein (aadat, pasand, log, projects); aaj ke chhote kaam nahi.</li>
                 <li>Password, API key aur card number khud chhup jaate hain, kabhi save nahi hote.</li>
                 <li>Har nayi baat chat mein "🧠 Yaad kar liya" ke saath dikhti hai. Memory tab mein aap khud bhi likh/mita sakte hain.</li></ul></details>
             </article>
             <article class="feature">
               <div class="feature-head"><span class="feature-icon">🔎</span>
-                <div><b>Web search</b><small>Taaza jawab, latest versions aur docs, peeche peeche (Tavily); chaho to Chrome mein dikha kar</small></div>
+                <div><b>Web search</b><small>Taaza maloomat peeche peeche dhoond kar asal source se tasdeeq; chahein to Chrome mein dikha kar</small></div>
                 <label class="switch"><input type="checkbox" name="search" aria-label="Web search"><span></span></label></div>
               <details><summary>Tafseel</summary><ul>
-                <li>Misaal: "Aaj dollar ka rate kya hai?", "Python ka latest version kya hai?", "FastAPI ke docs dekh kar batao", "Pakistan ka match kis ne jeeta?"</li>
+                <li>Har woh sawal jis ka jawab waqt ke saath badalta hai: khabrein, rates, software versions, schedules, natije, qawaneen.</li>
                 <li>Aam taur par search peeche hoti hai (Tavily): koi window nahi khulti, aap ko sirf jawab milta hai. Docs ya article ka poora page bhi isi tarah parhta hai.</li>
-                <li>Code likhne se pehle language/library ka latest version official site (python.org, pypi, npm) se khud check karta hai.</li>
+                <li>Tareeqa: pehle search, phir asal (official) source ka page parh kar jawab. Source mukhtalif hon to official aur naya maana jaata hai.</li>
+                <li>Code likhne se pehle har language, library ya service ka mojooda stable version aur docs official source se check karta hai.</li>
+                <li>Zaroorat ke mutabiq: sirf haal ke pages (din, hafta, mahina, saal), sirf ek website ke andar, ya gehri search.</li>
                 <li>"Search karo aur Chrome khula rakho" kahein to JARVIS ki Chrome window mein search hoti hai, aap dekhte hain, aur window khuli rehti hai.</li>
                 <li>Tavily key <code>.env</code> mein hai (mahine ki 1000 searches free). Had khatam ho to bina key wala mode, phir Chrome.</li></ul></details>
             </article>
@@ -114,17 +117,17 @@
                 <div><b>Reminders</b><small>Waqt pe yaad dilana, ya waqt pe koi kaam karna</small></div>
                 <label class="switch"><input type="checkbox" name="reminders" aria-label="Reminders"><span></span></label></div>
               <details><summary>Tafseel</summary><ul>
-                <li>Misaal: "5 baje namaz ka yaad dilana", "10 minute baad chai", "har subah 9 baje Peshawar ka mausam batana".</li>
+                <li>Do qism: sirf yaad dilana, ya waqt aane pe koi kaam khud kar ke nateeja batana.</li>
                 <li>Ek dafa, har ghante, roz, sirf weekdays (Mon–Fri) ya har hafte.</li>
                 <li>JARVIS khula hona chahiye. Band tha to jo reminder reh gaya, agli dafa kholte hi batata hai.</li>
                 <li>Band karne se reminders ruk jaate hain; on karne pe reh jaane wale bata deta hai.</li></ul></details>
             </article>
             <article class="feature">
               <div class="feature-head"><span class="feature-icon">▶️</span>
-                <div><b>YouTube</b><small>Gaane, naat, videos chalana aur download karna</small></div>
+                <div><b>YouTube</b><small>Music, videos aur podcasts chalana aur download karna</small></div>
                 <label class="switch"><input type="checkbox" name="youtube" aria-label="YouTube"><span></span></label></div>
               <details><summary>Tafseel</summary><ul>
-                <li>Misaal: "Koi achhi naat lagao", "Atif Aslam ka naya gaana chalao", "is video ka mp3 download karo", "gaana roko", "agla gaana".</li>
+                <li>Naam ya link se dhoond kar chalana, top 5 results, video (mp4) ya audio (mp3) download, roko/chalao aur agla track.</li>
                 <li>Aap ke Chrome mein chalta hai. Download background mein hota hai; khatam hone pe JARVIS batata hai.</li>
                 <li>Downloads: JARVIS Home › Downloads (video 1080p tak, audio mp3).</li></ul></details>
             </article>
@@ -133,7 +136,7 @@
                 <div><b>PDF, Word, Excel parhna</b><small>README, report, invoice, sheet: parh kar khulasa ya jawab</small></div>
                 <span class="always">Hamesha on</span></div>
               <details><summary>Tafseel</summary><ul>
-                <li>Misaal: "Desktop wali report.pdf ka khulasa karo", "is Excel mein total kitna hai?"</li>
+                <li>Khulasa, kisi sawal ka jawab, ya table aur sheet se hisaab.</li>
                 <li>PDF (scan ki hui bhi), Word .docx, Excel .xlsx. Purani .doc/.xls ko pehle naye format mein save karna hoga.</li>
                 <li>Parhi hui cheez sirf is baat-cheet mein rehti hai, pakki memory mein nahi jaati.</li></ul></details>
             </article>
@@ -142,13 +145,84 @@
                 <div><b>Computer use</b><small>JARVIS aap ka mouse aur keyboard chala kar kisi bhi app mein kaam kare</small></div>
                 <label class="switch"><input type="checkbox" name="computer" aria-label="Computer use"><span></span></label></div>
               <details><summary>Tafseel aur khatre</summary><ul>
-                <li>Misaal: "Excel mein A1 mein 500 likho", "WhatsApp Desktop mein Ali ki chat kholo", "Settings mein dark mode on karo".</li>
+                <li>Woh desktop apps jahan baqi tools nahi pohanchte: buttons, menus, forms aur dialogs.</li>
                 <li>Kaam ke dauran screen ke kinare narangi chamakte hain aur upar har qadam dikhta hai.</li>
                 <li>Rokna: mouse hilayein (JARVIS agla qadam nahi uthata aur aap se poochhta hai) ya "Jarvis ruko" bolein.</li>
                 <li>Khatra: ghalat click ho sakta hai. Send / Delete / Buy jaise button pe Hifazat mode ke mutabiq poochhta hai.</li>
                 <li>Screen ki tasveer samajhne ke liye Google Gemini ko jaati hai. Private cheezein khuli hon to on na karein.</li></ul></details>
             </article>
           </div>
+        </div>
+
+        <div class="pane" data-pane="worker" role="tabpanel" hidden>
+          <h3>Antigravity</h3>
+          <p class="lead">JARVIS ki awaaz aur shakhsiyat apni hai, kaam Google ke Antigravity engine se hota hai. Lambe kaam (coding, kai files, terminal) peeche worker karta hai, aur JARVIS aap se baat karta rehta hai. Worker ke do alag raaste hain. Har kaam ek waqt mein sirf ek raaste pe chalta hai.</p>
+          <fieldset>
+            <legend>Dimagh: JARVIS ki har baat</legend>
+            <label class="field"><span>Kis pe chale</span>
+              <select name="brain" aria-label="JARVIS ka dimagh">
+                <option value="antigravity">Antigravity SDK: Antigravity ke tools aur engine, API keys pe</option>
+                <option value="classic">Classic: JARVIS ka apna purana loop</option>
+              </select></label>
+            <small id="brain-state"></small>
+          </fieldset>
+          <h4>Raasta 1 · Antigravity CLI (Google login)</h4>
+          <div class="card worker-card">
+            <span class="feature-icon">🤖</span>
+            <div aria-live="polite">
+              <b id="worker-state">Check ho raha hai…</b>
+              <small id="worker-detail"></small>
+              <div class="meter" id="quota-meter" hidden><span id="quota-fill"></span></div>
+              <small id="worker-quota"></small>
+            </div>
+            <button type="button" id="worker-connect">Continue with Google</button>
+            <button type="button" id="worker-switch" class="ghost" hidden>Account badlein</button>
+            <button type="button" id="worker-disconnect" class="ghost" hidden>Disconnect</button>
+            <button type="button" id="worker-refresh" class="icon" title="Dobara check karein" aria-label="Dobara check karein">↻</button>
+          </div>
+          <div class="card login-help" id="worker-link" hidden>
+            <div><b>Browser nahi khula?</b>
+              <small>Yeh link kholein aur Google account chunein. Google koi code dikhaye to neeche daal kar bhejein.</small>
+              <button type="button" class="link" id="worker-url"></button>
+              <div class="code-row"><input id="worker-code" placeholder="Google ka code" aria-label="Google ka code"><button type="button" id="worker-send-code">Bhejein</button></div>
+            </div>
+          </div>
+          <h4>Raasta 2 · Antigravity SDK (API keys)</h4>
+          <div class="card worker-card">
+            <span class="feature-icon">🔑</span>
+            <div aria-live="polite">
+              <b id="sdk-state">Check ho raha hai…</b>
+              <small id="sdk-detail"></small>
+            </div>
+          </div>
+          <fieldset>
+            <legend>Kaam dena</legend>
+            <label><input type="checkbox" name="worker"> Lambe kaam worker ko do</label>
+            <label class="field"><span>Pehle kis ko</span>
+              <select name="worker_backend" aria-label="Kaam pehle kis raaste ko jaye">
+                <option value="auto">Auto: pehle CLI (Google login), woh na ho to SDK (API keys)</option>
+                <option value="cli">Pehle CLI, phir SDK</option>
+                <option value="sdk">Pehle SDK, phir CLI</option>
+              </select></label>
+            <label class="field"><span>Mehnat (effort)</span>
+              <select name="worker_effort" aria-label="Worker ki mehnat">
+                <option value="low">Low: tez, quota sab se zyada der chalta hai</option>
+                <option value="medium">Medium: kai files ki coding aur debugging</option>
+                <option value="high">High: sab se mushkil kaam, quota jaldi khatam</option>
+              </select></label>
+            <small>Yeh har kaam ki shuruaati mehnat hai. Mushkil kaam par JARVIS khud Medium chun sakta hai.</small>
+          </fieldset>
+          <h4>Haal ke kaam</h4>
+          <ul id="job-list"></ul>
+          <details class="notes"><summary>Zaroori baatein</summary><ul>
+            <li>CLI aur Antigravity app ek hi Google login aur ek hi haftawar quota istemal karte hain. "Account badlein" ya Disconnect se app bhi sign out ho jaati hai.</li>
+            <li>SDK aap ki .env wali Gemini API keys istemal karta hai. Ek key ki had poori ho to agli key pe wahi kaam jaari rehta hai.</li>
+            <li>Ek kaam kabhi dono raaston ko ek saath nahi jaata. Jis raaste ka quota beech kaam mein khatam ho, kaam ek dafa doosre raaste ko jaata hai, aur woh folder mein jo bana hai wahin se aage karta hai.</li>
+            <li>Dimagh Antigravity SDK pe ho aur keys khatam hon, to usi baat ka jawab classic dimagh deta hai. Woh bhi na chale to local model.</li>
+            <li>Worker apne folder ke andar files khud banata aur badalta hai. Terminal command ya folder se bahar badlaav se pehle Hifazat mode ke mutabiq "Ye karun?" poochha jaata hai.</li>
+            <li>Worker sirf files, code aur terminal ka kaam karta hai. Chrome, screen aur awaaz JARVIS khud sambhalta hai.</li>
+            <li>Har kaam JARVIS Home › Jobs mein darj hota hai. JARVIS band ho jaye to adhoora kaam baad mein aage chal sakta hai.</li>
+          </ul></details>
         </div>
 
         <div class="pane" data-pane="memory" role="tabpanel" hidden>
@@ -161,7 +235,7 @@
 
         <div class="pane" data-pane="reminders" role="tabpanel" hidden>
           <h3>Reminders</h3>
-          <p class="lead">Naya reminder bol kar ya likh kar lagayein: "5 baje namaz ka yaad dilana", "har subah 9 baje mausam batana".</p>
+          <p class="lead">Naya reminder JARVIS se bol kar ya likh kar lagayein. Lage hue reminders neeche hain; ✕ se mita sakte hain.</p>
           <ul id="reminder-list"></ul>
         </div>
 

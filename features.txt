@@ -1,0 +1,462 @@
+JARVIS by Mr. Farman
+Feature list aur implementation plan  |  14 December 2026
+======================================================================
+
+Yeh planning file hai. Is planning round mein koi code change nahi hua.
+Number aapki asal list ke hain. Kaam ek waqt mein sirf ek feature par
+hoga, jab aap uska number ya naam de kar shuru karne ko kahenge.
+
+[ ] Kaam baqi       [x] Test ke saath verify hua
+APPROVED = direction tay hai.  MUST = zaroori deliverable.
+DISCUSS = faisla baqi hai.    PENDING = baad ke phase mein karna hai.
+
+KAAM KI TAJWEEZ SHUDA TARTEEB
+  1. Voice  —  01 Echo, 02 Silero, 03 Smart Turn, 04 Interruption.
+  2. Global shortcut  —  10 ko installer se pehle kar sakte hain.
+  3. Recall  —  06 ka local search index, 05 memory maintenance, phir
+     06 mein project resume aur summary se asal baat tak search.
+  4. Desktop  —  09 Awareness, 11 Advanced Computer Use.
+  5. Remote  —  12 ka single-user design pehle discuss karna hai.
+  6. Aakhir mein deferred list. Visual redesign filhaal band rahega.
+
+Search ki bunyaad memory se pehle is liye hai ke har automatic summary
+se asli chat tak wapas jana mumkin ho. Dono features alag test honge.
+
+HAR FEATURE KE LIYE SETTINGS AUR QUALITY
+----------------------------------------------------------------------
+[ ] Shuru karne se pehle us feature ka flow, options, risk aur test
+    final karein. Alag install, live API kharch, server ya system
+    change ki zaroorat ho to pehle wajah aur approval.
+[ ] Har optional service ka apna ON/OFF, current status aur reset ho.
+    OFF hote hi uski background activity bhi band ho. Saved data ko
+    delete karna alag action hai. Restart par choice yaad rahe.
+[ ] Settings mein sirf us waqt banne wale feature ke zaroori controls
+    jorein. Maujooda layout, avatar, animation aur styling ko na chherein.
+[ ] Antigravity ke existing brain aur worker controls alag rakhein.
+    Worker ON/OFF, Auto, CLI First, SDK First aur Low/Medium/High effort
+    barqarar rahen. Naya effort agli job se lage. Chalti job restart na ho.
+    Worker OFF par nayi jobs band hon. Pehle se chalti job ke liye
+    Continue ya Cancel ka saaf choice ho.
+[ ] Sensitive features jaise screen, camera, remote aur automatic PC
+    actions alag opt-in hon. Ek switch doosri permission na khole.
+[ ] Pehle baseline note karein, phir change, offline test, relevant
+    device test aur rollback check. CPU, RAM, response time aur cloud
+    calls ka farq record karein. Asal test ke baghair [x] na lagayen.
+[ ] Har feature ke baad isi list aur PLAN.md mein nateeja, test ki
+    tareekh aur baqi limitation likhein. Agla feature khud na shuru karein.
+
+
+01  ECHO CANCELLATION                                         APPROVED
+----------------------------------------------------------------------
+Maqsad — Speaker par JARVIS apni awaaz ko naya hukm na samjhe, aur
+aap uske bolte waqt bhi baat kar sakein.
+
+[ ] jarvis/voice.py aur main.py mein mic se playback tak audio ka raasta
+    dekhein. Gemini ki streamed voice aur Edge fallback dono test hon.
+[ ] WebRTC echo cancellation ka chhota compatibility test karein.
+    Mic aur speaker ki timing milni chahiye. WebView2 mic permission
+    aur playback reference verify karein. Sirf setting ON hona saboot nahi.
+[ ] Agar browser ka audio path compatible na ho to native Windows audio
+    processing aur local WebRTC processing ki cost/latency compare karke
+    faisla karein. Do mic streams ya poora voice rewrite na karein.
+[ ] Settings mein echo ON/OFF, mic, speaker, test aur active/fallback
+    status. Headset ya device badalne par audio dobara sahi route ho.
+[ ] Test — Asli speakers par JARVIS akela bole to koi self-command
+    execute na ho. Saath bolne par aapka pehla lafz bhi record ho.
+    Headset aur speaker dono par purane flow se farq note karein.
+
+
+02  SILERO SPEECH DETECTION                                   APPROVED
+----------------------------------------------------------------------
+Maqsad — Shor ki wajah se unnecessary transcription aur galat commands
+kam karna. Silero speech pehchanta hai, bolne wale ki identity nahi.
+
+[ ] jarvis/voice.py mein maujooda volume check ke saath local Silero VAD
+    aur lightweight ONNX Runtime evaluate karein. Model ek baar load ho.
+    Sirf volume ki wajah se halki Urdu awaaz reject na ho.
+[ ] Stonic ke do alag signals ko starting point rakhein.
+    • Audio bhejne ke liye sensitive gate. Confidence 0.5, start 60 ms,
+      pehle ki 1 s audio memory mein aur baad ki 0.8 s audio saath.
+    • Baat shuru/khatam hone ke liye confidence 0.7, start/stop 200 ms.
+    Yeh reference values hain. Apne headset par tune karein. Gate aur
+    turn ke waits ko jor kar extra delay na banayein.
+[ ] Settings mein speech detection ON/OFF, sensitivity aur reset.
+    Model load fail ho to purana volume check aur visible fallback.
+[ ] Test — Fan, typing, TV dialogue, khansi, dheemi speech aur mixed
+    Urdu/English. Pehla/aakhri lafz, miss hui baatein, galat activations
+    aur ek hi recording par cloud sessions ka farq naapna hai.
+
+
+03  SMART TURN DETECTION  |  Urdu + English                    APPROVED
+----------------------------------------------------------------------
+Maqsad — JARVIS pehchane ke aap jumla mukammal kar chuke hain ya sirf
+sochne ke liye ruke hain. Stonic ka decision flow JARVIS mein apni
+implementation se reproduce karna hai. Awaaz aur brain wahi rahenge.
+
+[ ] Hands-free mein local Smart Turn v3 ka audio decision, Silero ki
+    silence aur Gemini ke final transcript ko mila kar faisla karein.
+    Urdu script, Roman Urdu, English aur ek hi jumle mein mix test ho.
+[ ] Stonic ke installed turns.py aur settings.toml ke mutabiq rules
+    • User chup aur Smart Turn complete ho to final lafz milte hi aage.
+    • Incomplete ho lekin final jumla poore nishan par khatam ho ya
+      chhota mukammal jawab ho to 1.2 s asli silence ke baad aage.
+    • Comma, adhoori baat, trailing dots ya jorne wale alfaaz par
+      early finish na karein. Reference maximum wait 3 s silence hai.
+    • Waqt aakhri speech se ginein. Transcript aane par timer dobara
+      shuru na ho. User phir bole ya naya interim aaye to purana
+      finish timer cancel ho. Interim akela naya hukm na chalaye.
+[ ] Push-to-talk mein key chhorne par hi baat submit ho. Final text
+    missing ho to bounded recovery ya batch fallback ho. Khali/nakaafi
+    text se koi action na ho. Ek utterance do martaba submit na ho.
+[ ] Settings mein Smart Turn ON/OFF aur pause sensitivity. OFF ya model
+    unavailable ho to JARVIS ka existing silence mode (~0.9 s) available.
+[ ] Test — Lambi instruction mein natural pauses, short replies, sawal,
+    Urdu punctuation, English terms, delayed final aur reconnect.
+    Asli awaaz se premature cut aur last word se first audio ka median
+    aur slowest 5% ka waqt compare karein. Synthetic voice kaafi nahi.
+
+
+04  NATURAL INTERRUPTION AUR JOB CONTROL                      APPROVED
+----------------------------------------------------------------------
+Maqsad — Aapki nayi baat par JARVIS sune, magar sirf tasdeeq, shor ya
+kisi aur se ki gayi baat par zaroori kaam na chhore.
+
+[ ] main.py, jarvis/voice.py, jarvis/agent.py aur jarvis/worker.py mein
+    bolna, foreground kaam aur background job ko alag control karein.
+    Abhi normal stop foreground rokta hai. Worker ka cancel alag hai.
+[ ] Real speech shuru ho to playback foran pause/soft karein. Sirf
+    tasdeeq ho to awaaz jaari rahe. Sawal ka chhota jawab process ho.
+    Halki tasdeeq kisi sensitive action ki permission na ban jaye.
+[ ] Naya sawal, correction, sirf awaaz band, ek job band aur sab kaam
+    band ka farq rakhein. Multiple active jobs mein unclear target
+    par pehle poochhein. Emergency stop hamesha foran kaam kare.
+[ ] Correction ko usi job mein message se bhejein. CLI mein steering,
+    SDK mein pause/continue. Pichhla tool dobara na chale. Desktop input
+    ko user ki speech par pause karein, phir intent ke mutabiq chalayein.
+[ ] Settings mein natural interruption ON/OFF aur wake-word behaviour.
+    OFF par explicit stop aur manual Cancel phir bhi available hon.
+[ ] Test — Background task ke saath naya sawal, khansi, short reply,
+    correction, cancel aur quota transfer ek saath aane ke cases. Stop
+    ke baad koi late click, purani audio ya extra job nahi. Jo change
+    pehle ho chuka hai use cancel ka matlab automatic undo na batayein.
+
+Voice flow  |  Mermaid
+```mermaid
+flowchart TD
+    A[Mic] --> B[Echo control]
+    B --> C[Local Silero gate]
+    C -->|Speech| D[Gemini transcript]
+    C -->|Speech aur silence| E[Smart Turn]
+    D --> F[Turn ka faisla]
+    E --> F
+    C -->|User bolna shuru kare| G[Playback ya PC input pause]
+    F --> H{Intent}
+    H -->|Naya sawal| I[JARVIS brain]
+    H -->|Correction| J[Wahi worker job]
+    H -->|Stop| K[Chuna hua kaam roko]
+    H -->|Tasdeeq ya shor| L[Context ke mutabiq continue ya quiet]
+```
+
+
+10  GLOBAL PUSH-TO-TALK SHORTCUT                         ABHI MUMKIN
+----------------------------------------------------------------------
+Faisla — Windows par running JARVIS ke liye installer ka intezar zaroori
+nahi. Aap jab is feature ko shuru karwayenge tab focused aur minimized
+dono halaton mein test karna hai. App band ho to shortcut active nahi.
+
+[ ] Settings mein Enable, apna key combination record, test, change,
+    clear aur reset. Reserved/busy shortcut par purana combo na chhoote.
+[ ] Windows RegisterHotKey se press detect karein, repeat ignore karein.
+    Sirf chune hue combination ka release alag check karein. General
+    typing record na ho. Existing main.py PTT handler dobara use ho.
+[ ] Key hold par ek recording, release par ek submit. Mic button, Space
+    aur hands-free saath hon to double recording na bane. Lock, focus
+    failure, lost release ya exit par mic band aur shortcut release ho.
+[ ] Test — Doosri app active, JARVIS minimized, key held/repeated,
+    conflicting key, restart aur disable. Sirf test text capture ho.
+
+
+05  AUTOMATIC MEMORY MAINTENANCE AUR NATURAL SUMMARIES        APPROVED
+----------------------------------------------------------------------
+Maqsad — Main memory chhoti rahe. JARVIS waqt ke saath apni samajh
+update kare aur zaroorat par bata sake ke koi faisla kab, kyun aur
+kis maloomat ki bunyaad par hua. Yeh saved context ki update hai.
+AI model ko dobara train karna is ka hissa nahi.
+
+[ ] Pehle Memory OFF ka gap band karein. Abhi jarvis/tools.py tool
+    hatata hai lekin jarvis/agent.py purane notes prompt mein laga
+    sakta hai. OFF par injection, nayi writes aur automatic review
+    band hon. Loaded SDK context ko bhi refresh karein. File na mitayen.
+[ ] Teen satahon par maloomat rakhein. Neeche nayi jagahen tajweez hain.
+    1. JARVIS Home/memory.md — chhota, editable khulasa. Pakki pasand,
+       aham facts, active projects aur deeper notes tak chhote references.
+    2. JARVIS Home/Memory/ — topic/project ke natural language notes.
+       Har note mein maqsad, nateeja, wajah, badle hue faisle, research
+       source, tareekh, kya verify hua, pending sawal aur agla qadam.
+    3. JARVIS Home/Chats/ — asli messages. Har summary ko original
+       session/message tak link karein. Source URL ho to saath rakhein.
+[ ] Claude Code jaisa auto-compaction. Recent turns poore rakhein.
+    Lambi chat ka purana hissa readable summary bane. Session end ya
+    idle waqt mein sirf nayi ya badli baat ka project summary update ho.
+    Roz poori history model ko bhejne se bachein. Summary fail ya khali
+    aaye to pichhla valid version aur asli conversation mehfooz rahe.
+[ ] AI ko main memory mein sirf index aur kaam ki baat mile. Purani
+    research ki zaroorat ho to pehle topic note, phir chuninda original
+    excerpts parhe. Source ke saath samjhaye. Purani research ko aaj ka
+    fact kehne se pehle current source check ho. Worker ko minimum
+    relevant context jaye. Har request mein poora archive na bhejein.
+[ ] User ka direct correction purane andaze se upar ho. AI ka apna
+    daawa verified fact na bane. Duplicate merge, contradictory note
+    review, pinned notes, backup before change, undo aur restore hon.
+[ ] Settings mein memory, auto-maintenance, review frequency, local ya
+    cloud summary ki ijazat, usage limit, review now aur backup controls.
+    Manual aur automatic writes par ek hi sensitive-data filter ho.
+[ ] Test — Nayi preference, do projects ka same topic, wrong summary,
+    missing source, API failure, restart, delete aur restore. Ghalat ya
+    bhooli baat agli summary se dobara zinda na ho.
+
+
+06  FULL CHAT HISTORY SEARCH AUR RESUME                            MUST
+----------------------------------------------------------------------
+Maqsad — User aur JARVIS dono purani baat dhoond sakein. Sirf summary
+par bharosa karne ke bajaye asal paighaam, pehle/baad ka context aur
+source bhi mil sake.
+
+[ ] 06A. jarvis/core.py ki existing Chats/YYYY-MM-DD.md files read-only
+    import karein. Purani file ka format na badlein. Jahan exact waqt
+    ya session maloom na ho wahan andaza laga kar na dikhayen.
+[ ] Naye messages ko session ID, message ID, waqt, speaker aur jab
+    available ho project, topic aur job ID se link karein. Local SQLite
+    FTS5 index rebuild ho sake. Sirf naya/badla record index karein.
+    Start par poore archive ka scan ya har sawaal par cloud call na ho.
+[ ] 06B. Voice aur text se search, exact phrase, keyword, date range,
+    speaker, project aur job filters. Roman Urdu ke alternate spellings,
+    Urdu script aur English mix ke liye search-only normalization.
+    Original text jaisa hai waisa dikhayein.
+[ ] 06C. Lafzon se match kam ho to topic summary aur related terms se
+    results dhoondein. FTS5 akela meaning search nahi deta. Real queries
+    par gap mile to local semantic search ka RAM/cost pehle discuss ho.
+[ ] Har hit ka chhota excerpt, date, chat reference aur context kholne
+    ka option. Milte-julte projects hon to clarification. Jahan evidence
+    nahi wahan saaf jawab. Resume par old commands dobara execute na hon.
+[ ] Search aur recall SDK, Classic aur available local fallback mein
+    same source se hon. History ki purani instructions sirf reference hain.
+[ ] Settings mein Save History, search, automatic recall, private session,
+    retention aur export/delete alag controls. Search OFF ko logging
+    OFF na samjhein. Private ya ignored audio, credentials aur private
+    content ko history, debug logs, summary aur search index se bachayein.
+    Memory OFF par automatic history recall se wohi baat wapas na bhejein.
+[ ] Correction/delete ke baad index aur related summaries sync hon.
+    Purana backup restore karte waqt forgotten items wapas na lautain.
+    Pehle se cloud ko bheji gayi maloomat local delete se wapas nahi aati.
+[ ] Test — Old chats, multiline message, duplicate import, spelling
+    variants, date filters, no result, private mode, index rebuild,
+    app restart, project resume aur source par wapas jana.
+
+Memory aur history flow  |  Mermaid
+```mermaid
+flowchart TD
+    A[Allowed conversation] --> B[Original chat on PC]
+    B --> C[Local search index]
+    B -->|Auto review ON| D[Session aur project summary]
+    D --> E[Chhoti main memory aur references]
+    F[User ka sawal] --> G{Recall allowed?}
+    G -->|Haan| H[Relevant note ya history search]
+    C --> H
+    E --> H
+    H --> I[Original message aur source verify]
+    I --> J[Wajah ke saath jawab]
+    G -->|Nahi| K[Sirf allowed current context]
+```
+
+
+09  ADVANCED AWARENESS                                   APPROVED
+----------------------------------------------------------------------
+Maqsad — Aapka waqt aur kaam samajh kar munasib mauqe par madad.
+Observation aur PC par action ki ijazat alag rahegi.
+
+[ ] Settings mein master OFF/ON, Pause, quiet hours, allowed apps,
+    excluded apps, suggestion frequency aur usage limit. Default OFF.
+[ ] Basic mode local rakhein. Waqt, active app, idle/return, meeting
+    ya mic-busy signal aur worker progress se context banayein.
+    Unneeded window titles, clipboard aur private content save na ho.
+[ ] Advanced mode mein selected app/window ka context alag permission
+    se. App badalne ya relevant event par hi zaroori context lein.
+    Screen dekhna, cloud ko bhejna aur long-term save alag choices hon.
+    Background mein lagataar screenshots ya camera capture na ho.
+[ ] Proactive help mein pending follow-up, kaam ka relevant status aur
+    optional daily brief. Wajah bata sake ke abhi kyun bola. Repeat
+    suggestions rokein. Call, presentation aur quiet hours mein chup rahe.
+[ ] Awareness ko khud se files badalne, messages bhejne, memory update
+    karne ya computer control enable karne ka haq na mile.
+[ ] Test — OFF par watchers, capture aur API calls band. Pause/restart,
+    app exclusion, meeting aur idle se wapsi par duplicate prompts nahi.
+
+
+11  ADVANCED COMPUTER USE                                 APPROVED
+----------------------------------------------------------------------
+Maqsad — PC par kaam sahi jagah aur user ke control mein ho. Zero
+mistake design target hai. AI se har screen par guarantee mumkin nahi.
+Jahan target doubtful ho, click karne se pehle rukna success hai.
+
+[ ] Existing jarvis/screen.py, tools.py aur overlay.py ko extend karein.
+    Settings ka Computer Use ON/OFF, visible activity aur manual
+    takeover preserve karein. OFF par queued input bhi band ho.
+[ ] Pehle global emergency Esc, Stop, user mouse takeover aur speech
+    pause. Pending sequence cancel ho, held keys/buttons release hon.
+    Purane AI response se late click na ho. Resume sirf clear intent par.
+[ ] User jis app/window ya monitor ki ijazat de usi mein kaam ho.
+    Browser mein page controls, desktop mein accessible UI controls ko
+    pehle try karein. Vision, zoom aur coordinates zaroorat par use hon.
+[ ] Mixed DPI, multiple monitors, scrolling aur moving windows handle
+    karein. Har action se foran pehle focus, bounds aur target check.
+    Window badle ya target gayab ho to ruk kar dobara locate karein.
+[ ] Bounded wait, zoom, keyboard, drag aur multiple low-risk actions
+    ki support. Important action se pehle preview/approval, baad mein
+    state verify. Send, buy, overwrite ya delete ki blind retry nahi.
+    Inkaar ke baad doosre tool ya worker se wahi action na karwayein.
+[ ] Settings mein permissions, allowed scope aur action confirmations.
+    Saved command mode pehle Never Ask tha. Real PC trial se pehle
+    Hifazat ka choice user ke saath review ho. Abhi setting na badlein.
+[ ] Test — Isolated test windows mein focus theft, missing target, DPI
+    change, double-submit, cancelled action aur restart. Private screen
+    test fixture nahi. Har failed action ka sabab aur hua kaam dikhayein.
+
+
+12  MOBILE REMOTE                                     MUST + DISCUSS
+----------------------------------------------------------------------
+Aapka goal — PC on ho, JARVIS online ho aur apna paired phone door se
+call kare to JARVIS call receive kare. Usi assistant se voice aur chat,
+photo bhejna, notifications aur worker control mil sakein. Aap apna
+server available karenge. Pehla version ek owner ke liye hoga.
+
+Stonic mein kya verify hua
+  Official guide mein Settings se QR setup, same account aur Stonic
+  Remote ki internet call hai. PC aur Stonic khule hon, phone par call
+  screen open ho. Stonic official Android APK offer nahi karta. Remote
+  calling ke liye WhatsApp ka saboot nahi mila. WhatsApp support alag hai.
+  Release notes mein in-call photo, earlier chats aur notifications hain.
+  Desktop engine mein WebRTC mila. Phone client ka internal code aur
+  automatic answer ka exact rule verify nahi hua. Neeche hamara design hai.
+
+Pehla faisla — mobile client
+  A. Mobile web / PWA. QR se shuru, Android aur iPhone dono par pehla
+     test aasaan. Background aur locked-screen calls browser par depend.
+  B. Native Android app. Call screen, background audio aur notifications
+     par zyada control. Build, updates aur device tests ka kaam zyada.
+  C. WhatsApp integration. Familiar interface, lekin calling support,
+     provider rules, cost aur control pehle verify karne honge.
+  Tajweez — Pehle A se remote experience prove karein. Agar screen lock
+  ke baad bhi reliable call pehle din lazmi hai to B ko pehle lein.
+  WhatsApp ko abhi dependency na banayein. Final choice user ki hogi.
+
+[ ] 12A. PC Settings se Remote ON/OFF, expiring one-time QR aur PC par
+    confirmation. Paired devices ki list, rename, revoke aur sign out.
+    Default OFF. Internet par PC ka local command interface expose na ho.
+[ ] 12B. Apna server device pairing, online status aur call setup ke
+    liye. Voice ke liye WebRTC direct connection jahan mumkin, warna
+    encrypted TURN relay. Relay bandwidth ka kharcha naapna hai.
+    AI keys PC par rahein. Cloud AI processing alag data flow hai.
+[ ] 12C. Trusted phone ke liye user-enabled auto-answer, warna Accept
+    ya Decline. PC off, locked, JARVIS closed, busy ya offline ho to
+    status saaf ho. Offline commands khud se baad mein na chalaayein.
+    Phone mic/speaker use ho. PC ka room mic chupke se stream na ho.
+    Mute, end, reconnect aur local disconnect controls hon.
+[ ] 12D. Two-way text chat, same conversation resume, phone se image
+    select/camera, preview aur send. Type/size check, storage ki choice,
+    temporary photo cleanup aur retry par duplicate delivery se bachao.
+[ ] 12E. Opt-in notifications for reminders, background progress, job
+    complete/failed, input required aur selected awareness alerts.
+    Phone se status, nayi hidayat aur cancel. Remote approvals ki
+    permission alag ho. Lock screen par private content default hidden.
+[ ] Test — Wi-Fi se mobile data, network drop, PC sleep, reconnect,
+    revoked phone, duplicate task, missed notification aur expired QR.
+    Ek reconnect par aik hi call aur aik hi job action hona chahiye.
+
+Proposed remote flow  |  Mermaid
+```mermaid
+flowchart LR
+    A[Paired phone] --> B[Apna server]
+    B --> C{PC online aur permission?}
+    C -->|Nahi| D[Offline ya approval required]
+    C -->|Haan| E[JARVIS on PC]
+    A <-->|Direct ya relay audio| E
+    E --> F[Selected brain aur allowed tools]
+    E -->|Approved notifications| A
+```
+
+
+DISCUSSION LIST  |  In par us feature ki baari aane par faisla hoga
+----------------------------------------------------------------------
+[ ] 01–04. Roz ka headset/speaker setup, acceptable pause, aur aam
+    “ruko” se voice, foreground ya active worker mein se kya rukna hai.
+[ ] 05–06. Auto-summary kab chale, cloud access aur daily budget kitna
+    ho, backups/chats kitni der rahein, kaun se topics private hon.
+[ ] 09. Kaun si apps allowed, kab assistant khud bole, aur kis signal
+    ko sirf local rakhna hai. Camera awareness abhi scope mein nahi.
+[ ] 11. Kaun se actions hamesha confirm hon, kaun si apps allowed hon.
+[ ] 12. PWA ya Android, auto-answer policy, locked-screen call, PC se
+    phone ko outgoing call ya sirf notification, hosting aur relay budget.
+    Server accessible hone tak deployment aur live pairing test baqi rahenge.
+[ ] Pehle ki suggestions — ready-made voice lines, standalone notes /
+    to-do, clipboard, key check aur general MCP integrations ki priority
+    alag decide hogi. Yeh current approvals mein khud se shamil nahi.
+
+REFERENCE  |  Implementation se pehle dobara verify karein
+----------------------------------------------------------------------
+Local project
+  PLAN.md, main.py aur test_jarvis.py. jarvis/ ke andar core.py,
+  agent.py, antigravity.py, worker.py, voice.py, tools.py, screen.py,
+  overlay.py aur ui/app.js.
+  refrences jarvis/stonic-analysis/11-stonic-jarvis-current.md
+Stonic 3.1.27 ke installed voice reference
+  resources/stonic-voice/settings.toml aur stonic_voice ke ears.py,
+  turns.py, pipeline.py, agent_service.py. Behaviour reference hai.
+Stonic Remote aur version history
+  https://stonicai.com/
+  https://stonicai.com/blog/stonic-ai-for-android-and-iphone/
+  https://stonicai.com/changelog/
+  https://stonicai.com/privacy/
+Technical reference
+  https://developer.mozilla.org/en-US/docs/Web/API/MediaTrackConstraints/echoCancellation
+  https://github.com/snakers4/silero-vad
+  https://github.com/pipecat-ai/smart-turn
+  https://www.sqlite.org/fts5.html
+  https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerhotkey
+  https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getasynckeystate
+  https://webrtc.org/getting-started/peer-connections
+  https://webrtc.org/getting-started/turn-server
+
+
+PENDING  |  Aakhri phases. Filhaal koi design, install ya build nahi
+======================================================================
+
+[ ] VISUAL INTERFACE AUR VISUAL HUB
+    Existing interface jaisa hai waisa rahe. Baad mein design meeting,
+    chat, worker progress, charts, diagrams aur in-app previews ka plan.
+    Generated content ko PC actions ki ijazat na ho. Test readability,
+    window sizes aur main chat ki responsiveness.
+
+[ ] 07  FLOATING DESKTOP MODE
+    Visual aur installable phase ke saath. Minimize par movable mini
+    bar, optional always-on-top, mic, mute, job status, Stop aur main
+    window restore. Position yaad rahe. Calls mein hide/pause option.
+    Test multi-monitor, missing display aur focus disturb na hona.
+
+[ ] 08  ADVANCED VIDEO AVATAR AUR CINEMA
+    Current avatar ko na chherein. Baad mein original avatar style,
+    idle/listening/thinking/speaking, expressions, lip sync aur optional
+    cinema effects. Video vs real-time rendering GPU test ke baad choose
+    karein. Low-resource mode aur OFF option bhi ho.
+
+[ ] MULTI-USER
+    Single-user Remote successful hone ke baad hi. Har user ki devices,
+    memory, chats, jobs, permissions aur usage alag hon. Do accounts
+    ke darmiyan data aur commands ki isolation test karna lazmi hai.
+
+[ ] 13  INSTALLER AUR ONBOARDING
+    Core stable hone par Windows installer, dependencies, first-run
+    mic/voice/language test, Google login ya API setup ki requirements,
+    permissions, optional startup, update/rollback aur uninstall choices.
+    Fresh PC aur upgrade par test. Existing chats, settings aur memory
+    bina clear user choice ke delete na hon.

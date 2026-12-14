@@ -3,6 +3,7 @@ import array, asyncio, contextlib, io, json, os, queue, re, shutil, sys, tempfil
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 os.environ["JARVIS_HOME"] = tempfile.mkdtemp(prefix="jarvis-test-")  # the test run's memory, reminders and chats stay out of the real JARVIS Home
 from google.genai import errors, types
 from jarvis import agent, core, reminders, screen, tools, voice
@@ -15,6 +16,8 @@ core.attach(lambda js: (e := json.loads(js[len("onJarvis("):-1]))["event"] == "l
 approve, asked = [True], []
 core.confirm = lambda command: asked.append(command) or approve[0]  # stands in for the Haan/Nahi dialog
 core.settings["mode"] = "risky"
+live_keys, core.KEYS = core.KEYS, []  # isolate chat, voice and worker tests even on a configured PC
+core.settings["brain"] = "classic"
 
 # command modes: risky asks only for commands that change something
 for c in ["Get-ChildItem C:/ | Sort-Object Length | Select-Object -First 5", "dir; ipconfig /all", "Get-Process | Where-Object { $_.CPU -gt 5 } | ft Name",
@@ -38,6 +41,7 @@ note = Path(tempfile.mkdtemp()) / "new" / "note.txt"
 assert "Wrote 2 lines" in tools.write_file(file=str(note), content="a\nb") and note.read_text() == "a\nb" and not asked  # a new file: no question
 said_lines, core.speak = [], lambda text: said_lines.append(text)
 assert "Keep working" in tools.say(message="[cheerful] Shuru!") and said_lines == ["[cheerful] Shuru!"]
+assert tools.say(message="Ab click karti hoon").startswith("Not spoken") and len(said_lines) == 1  # an update per click is not spoken
 approve[0] = False
 assert tools.run_command(command='Write-Output "a b"; 6*7') == "a b\n42" and not asked  # read-only: runs without asking
 assert "said no" in tools.run_command(command="Remove-Item C:/nothing")
@@ -45,6 +49,7 @@ assert "said no" in tools.open_item(target="C:/Windows/System32/calc.exe")
 assert "said no" in tools.write_file(file=str(note), content="x") and note.read_text() == "a\nb"  # overwriting asks first
 core.settings["mode"] = "none"
 assert tools.run_command(command="Set-Variable x 5; $x") == "5"
+assert tools.run_command(command="Write-Output failed; exit 3") == "failed\n(exit code 3)"  # a failure says so, even with output
 tools.COMMAND_WAIT, start = 1, time.time()  # a program that keeps running (an app window) must not freeze JARVIS
 assert "Still running" in tools.run_command(command=f'& "{sys.executable}" -c "import time; time.sleep(4)"') and time.time() - start < 3
 tools.COMMAND_WAIT = 120
@@ -122,10 +127,10 @@ def fake_step(busy_at=None):
         return types.GenerateContentResponse(candidates=[types.Candidate(content=types.Content(role="model", parts=[part]))])
     return SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
 a = Agent()
-a.clients, said_lines[:] = [fake_step(busy_at=3), fake_step()], []
+a.clients, said_lines[:], tools._said["at"] = [fake_step(busy_at=3), fake_step()], [], 0
 assert a.ask("Ek project banao")[1] == "Ho gaya." and said_lines == ["Shuru!"] and len(a.history) == 4  # turn, call, result, reply
 # stopped mid-task: the step under way finishes, no new step starts, and the history has no call left without its result
-a.clients, said_lines[:] = [fake_step()], []
+a.clients, said_lines[:], tools._said["at"] = [fake_step()], [], 0
 assert a.ask("Ek project banao", stopped=lambda: bool(said_lines))[1] == "Ji, rok diya." and said_lines == ["Shuru!"]
 assert [c.role for c in a.history[-4:]] == ["user", "model", "user", "model"] and "Stopped" in a.history[-1].parts[0].text
 heard_turns = []  # overheard talk is marked, and the model may answer <quiet>
@@ -136,6 +141,37 @@ answers = iter([[], [types.Part.from_text(text="Ji.")]])  # an empty answer firs
 a.clients = [SimpleNamespace(models=SimpleNamespace(generate_content=lambda model, contents, config: types.GenerateContentResponse(
     candidates=[types.Candidate(content=types.Content(role="model", parts=next(answers)))])))]
 assert a.ask("Kya haal hai?")[1] == "Ji."
+# a reply that only promises the work (no tool ran) gets one reminder, then the work happens; a second promise is not pushed again
+def scripted(*parts):
+    replies, heard = iter(parts), []
+    def generate_content(model, contents, config):
+        heard.append(contents[-1].parts[0].text or "")
+        return types.GenerateContentResponse(candidates=[types.Candidate(content=types.Content(role="model", parts=[next(replies)]))])
+    return SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)), heard
+client, heard = scripted(types.Part.from_text(text="[cheerful] Bilkul, abhi banata hoon!"),
+                         types.Part.from_function_call(name="list_folder", args={"folder": str(core.ROOT)}), types.Part.from_text(text="Ho gaya."))
+a.clients = [client]
+assert a.ask("Ek calculator bana do")[1] == "Ho gaya." and "called no tool" in heard[1] and len(heard) == 3
+client, heard = scripted(types.Part.from_text(text="Main bana rahi hoon."), types.Part.from_text(text="Main bana rahi hoon."))
+a.clients = [client]
+assert a.ask("Ek calculator bana do")[1] == "Main bana rahi hoon." and len(heard) == 2
+client, heard = scripted(types.Part.from_text(text="Wa alaikum salam!"))  # an ordinary answer is not touched
+a.clients = [client]
+assert a.ask("Salam")[1] == "Wa alaikum salam!" and len(heard) == 1
+# stuck: the same call with the same result again, or three failures in a row, comes back with a note to change course
+done, fails = {}, [0]
+flaky = {"fetch": lambda **kw: "Error: 404 Not Found", "ok": lambda: "done", "script": lambda: "Traceback (most recent call last): x\n(exit code 1)"}
+assert agent._run(SimpleNamespace(name="fetch", args={"url": "a"}), flaky, done, fails) == "Error: 404 Not Found"
+assert agent._run(SimpleNamespace(name="script", args=None), flaky, done, fails).endswith("(exit code 1)") and fails == [2]
+third = agent._run(SimpleNamespace(name="fetch", args={"url": "a"}), flaky, done, fails)
+assert "already made this exact call" in third and "3 attempts in a row have failed" in third
+assert agent._run(SimpleNamespace(name="ok", args={}), flaky, done, fails) == "done" and fails == [0]
+assert "no tool named" in agent._run(SimpleNamespace(name="nope", args={}), flaky, done, fails)
+# a link in the user's own message counts as real for download
+a.clients = [SimpleNamespace(models=SimpleNamespace(generate_content=lambda model, contents, config: types.GenerateContentResponse(
+    candidates=[types.Candidate(content=types.Content(role="model", parts=[types.Part.from_text(text="Ji.")]))])))]
+a.ask("yeh file save karo https://files.example.net/setup.zip")
+assert "https://files.example.net/setup.zip" in tools._seen_urls
 core.MODELS = saved_models
 
 # voice: [tone] and [sound] marks become Gemini's style and sound tags; the chat shows neither
@@ -286,12 +322,14 @@ assert a.history == before, "a failed summary must not drop old turns"
 # JARVIS Home: the test run writes only into its temporary folder
 assert core.DATA == Path(os.environ["JARVIS_HOME"]) and all(d.is_dir() for d in (core.WORK, core.DOWNLOADS, core.CHATS))
 
-# feature switches: a feature switched off in Settings takes its tool away; computer use starts off
+# feature switches: a feature switched off in Settings takes its tool away; computer use and the worker start off
 names = lambda: [f.__name__ for f in tools.active()]
-assert len(tools.ALL) == 15 and "computer" not in names() and "web_search" in names()
-core.settings["search"], core.settings["computer"] = False, True
-assert "web_search" not in names() and "computer" in names()
-core.settings["search"], core.settings["computer"] = True, False
+assert len(tools.ALL) == 17 and "computer" not in names() and "worker" not in names() and "web_search" in names()
+core.settings["search"], core.settings["computer"], core.settings["worker"] = False, True, True
+assert "web_search" not in names() and "computer" in names() and "worker" in names()
+assert "# Skill: the background worker" in Agent()._system()  # the worker's skill rides along only while the worker is on
+core.settings["search"], core.settings["computer"], core.settings["worker"] = True, False, False
+assert "# Skill:" not in Agent()._system()
 
 # reminders: a wrong or passed time is refused with the reason; due ones fire once, marked late; repeating ones move on, weekdays skip the weekend
 now = datetime(2026, 12, 11, 9, 0)  # a Friday
@@ -447,9 +485,20 @@ def fake_tavily(path, body):
         return {"answer": "Python 3.15 is the latest.", "results": [{"title": "Python Releases", "url": "https://www.python.org/downloads/", "content": "Python 3.15.1 Dec 2026"}]}
     return {"results": [{"url": body["urls"][0], "raw_content": "\n".join(f"line {n}" for n in range(1, 201))}], "failed_results": []}
 tools._tavily = fake_tavily
-assert tools.web_search(query="latest python") == ("Answer drawn from these results: Python 3.15 is the latest.\n\n"
-                                                   "[1] Python Releases - https://www.python.org/downloads/\nPython 3.15.1 Dec 2026")
+assert tools.web_search(query="latest python") == ("Search service's summary (secondary; check it against the sources): Python 3.15 is the latest.\n\n"
+                                                   "[1] Python Releases - https://www.python.org/downloads/\nPython 3.15.1 Dec 2026" + tools.VERIFY)
 assert tavily_calls == [("/search", {"query": "latest python", "max_results": 5, "include_answer": True})]
+# filters: a period, one website (a URL given as site keeps only its domain), a deeper search; bad values are refused before any request
+tavily_calls[:] = []
+tools.web_search(query="release notes", recent="Week", site="https://docs.example.org/en/latest/", thorough=True)
+assert tavily_calls == [("/search", {"query": "release notes", "max_results": 5, "include_answer": True, "time_range": "week",
+                                     "include_domains": ["docs.example.org"], "search_depth": "advanced", "chunks_per_source": 3})]
+assert tools.web_search(query="x", recent="decade").startswith("Error: recent") and tools.web_search(query="x", site="not a site").startswith("Error: site")
+assert len(tavily_calls) == 1
+# a dated source shows its date
+tools._tavily = lambda path, body: {"results": [{"title": "Notice", "url": "https://example.org/n", "content": "Text.", "published_date": "Wed, 09 Dec 2026 10:00:00 GMT"}]}
+assert tools.web_search(query="notice") == "[1] Notice (Wed, 09 Dec 2026 10:00:00 GMT) - https://example.org/n\nText." + tools.VERIFY
+tools._tavily = fake_tavily
 # a whole page (docs) through read_file: clean text in pages of 150 lines, one request for both pages
 assert "line 150\n[lines 1-150 of 200]" in tools.read_file(file="https://docs.python.org/3/whatsnew/")
 assert tools.read_file(file="https://docs.python.org/3/whatsnew/", start_line=151).endswith("line 200\n[lines 151-200 of 200]") and len(tavily_calls) == 2
@@ -515,7 +564,45 @@ assert visited[-1].endswith("q=dollar+rate") and len(a.resting) == 2
 # "search it and keep Chrome open": the user watches it in the Chrome window, Tavily isn't asked
 tools._tavily, tavily_calls[:] = fake_tavily, []
 assert tools.web_search(query="python 3.15 features", show=True) == "Google: Peshawar 14°C, cloudy" and visited[-1].endswith("q=python+3.15+features") and not tavily_calls
+# the same filters in the Chrome window: Google's site: and its time filter
+tools.web_search(query="changelog", show=True, recent="month", site="example.org")
+assert visited[-1] == "https://www.google.com/search?q=site%3Aexample.org+changelog&tbs=qdr:m" and not tavily_calls
 tools._browser, tools._read, tools._tavily = real_browser, real_read, real_tavily
+
+# pictures: web_search images=True lists each with its page, description and link, before the results
+pic_url, sent = "https://cdn.example.org/pics/red%20box.png?size=large", []
+tools._tavily = lambda path, body: sent.append(body) or {"results": [{"title": "Boxes", "url": "https://example.org/boxes", "content": "About boxes."}],
+                                                         "images": [{"url": pic_url, "title": "Red box - Example", "description": "A red square."}, "https://cdn.example.org/plain.jpg"]}
+out = tools.web_search(query="red box", images=True)
+assert sent[0]["include_images"] and sent[0]["include_image_descriptions"]
+assert out.index("[p1] Red box - Example · A red square. · " + pic_url) < out.index("[1] Boxes") and "[p2] ? · not described · https://cdn.example.org/plain.jpg" in out
+tools._tavily = real_tavily
+# download: only a link that came from a tool result or the user; a picture comes back with what it shows; the real type names the file
+from PIL import Image
+picture = io.BytesIO()
+Image.new("RGB", (640, 480), "red").save(picture, "PNG")
+served, real_urlopen, real_vision = {}, tools.urllib.request.urlopen, tools.vision
+class Served(io.BytesIO):
+    def __init__(self, data, kind):
+        super().__init__(data)
+        self.headers = SimpleNamespace(get_content_type=lambda: kind)
+    __enter__ = lambda self: self
+    __exit__ = lambda self, *exc: None
+tools.urllib.request.urlopen = lambda request, timeout: Served(*served[request.full_url])
+tools.vision = lambda data, question, mime="image/jpeg": "A plain red square."
+served[pic_url] = (picture.getvalue(), "image/png")
+assert tools.download(url="https://images.example.com/photo-1544005313.jpg").startswith("Error: this link did not appear")  # made up
+size_kb = len(picture.getvalue()) // 1024
+assert tools.download(url=pic_url) == f"Saved {core.DOWNLOADS / 'red box.png'} (640x480 PNG, {size_kb} KB). It shows: A plain red square."
+assert tools.download(url=pic_url, name="actor.jpg").endswith(f"actor.png (640x480 PNG, {size_kb} KB). It shows: A plain red square.")
+assert f"{core.DOWNLOADS / 'red box (2).png'}" in tools.download(url=pic_url)  # nothing is overwritten
+page, fake, doc = "https://example.org/gallery", "https://example.org/broken.jpg", "https://example.org/files/report"
+tools.note_urls(f"links: {page} {fake}, {doc}.")
+served |= {page: (b"<html></html>", "text/html"), fake: (b"not a picture", "image/jpeg"), doc: (b"%PDF-1.4 test", "application/pdf")}
+assert "opens a web page" in tools.download(url=page) and "not a readable image" in tools.download(url=fake)
+assert tools.download(url=doc) == f"Saved {core.DOWNLOADS / 'report.pdf'} (application/pdf, 0.0 MB)."
+assert sorted(f.name for f in core.DOWNLOADS.iterdir()) == ["actor.png", "red box (2).png", "red box.png", "report.pdf"]  # no half files left
+tools.urllib.request.urlopen, tools.vision = real_urlopen, real_vision
 
 # the brain's view of a turn: an event is marked and answered in Urdu; a gap of an hour or more since the last message is mentioned
 seen = []
@@ -547,9 +634,314 @@ while len(ran) < 2 and time.time() < deadline:
 assert ran == [(7, "Reminder due now: chai.", "event"), (7, "nayi baat", "user")]
 api.save_memory("<!-- note -->\r\n- Ali ka birthday 5 May\r\n")  # the Settings page saves what the user typed
 assert api.memory_text() == "<!-- note -->\n- Ali ka birthday 5 May\n"
+
+# background worker: agy's sign-in and allowance as the CLI prints them
+from jarvis import worker
+real_cli, real_quota = worker._cli, worker.quota
+cli = lambda code, out: (lambda *args, timeout=30: SimpleNamespace(returncode=code, stdout=out, stderr=""))
+worker._cli = cli(0, "Signed in as someone@example.com (Google OAuth).\n")
+assert worker.account() == "someone@example.com"
+worker._cli = cli(1, "Not signed in.\n")
+assert worker.account() == ""
+worker._cli = cli(0, json.dumps({"command": {"data": {"groups": [{"buckets": [
+    {"window": "weekly", "remaining_fraction": 0.25, "reset_time": "2026-12-13T14:16:05Z"},
+    {"window": "5h", "disabled": True, "remaining_fraction": 0.99}]}]}}}))  # a disabled limit doesn't count
+assert worker.quota() == {"left": 0.25, "reset": "2026-12-13T14:16:05Z"}
+worker._cli = real_cli
+
+# the worker over ACP: a fake agent stands in for `agy acp` (same messages, no quota spent)
+FAKE_ACP = r'''
+import json, sys
+log = open(sys.argv[1], "a", encoding="utf-8")
+def send(m):
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0"} | m) + "\n")
+    sys.stdout.flush()
+def update(sid, u):
+    send({"method": "session/update", "params": {"sessionId": sid, "update": u}})
+def say(sid, text):
+    update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})
+REPORT = "\nSTATUS: done\nSUMMARY: {}\nFILES: C:/w/notes.md\nCHECKED: read it back\nOPEN: none"
+running, asked, sessions, questions = {}, {}, 0, 900
+for line in sys.stdin:
+    log.write(line)
+    log.flush()
+    m = json.loads(line)
+    method, params = m.get("method"), m.get("params") or {}
+    if method is None:  # JARVIS's answer to an approval request
+        sid, prompt, silent = asked.pop(m["id"])
+        choice = m["result"]["outcome"].get("optionId", "cancelled")
+        if not (silent and choice.startswith("reject")):  # the real agy ends its turn without a word after a refusal
+            say(sid, REPORT.format("permission " + choice))
+        send({"id": prompt, "result": {"stopReason": "end_turn"}})
+    elif method == "initialize":
+        send({"id": m["id"], "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        sessions += 1
+        send({"id": m["id"], "result": {"sessionId": f"s{sessions}"}})
+    elif method in ("session/set_config_option", "session/set_mode", "session/resume"):
+        send({"id": m["id"], "result": {}})
+    elif method == "session/cancel" and params["sessionId"] in running:
+        send({"id": running.pop(params["sessionId"]), "result": {"stopReason": "cancelled"}})
+    elif method == "session/prompt":
+        sid, text = params["sessionId"], params["prompt"][0]["text"]
+        if "credit warning" in text:
+            say(sid, "Your AI credit balance is too low to continue.")
+        if sid in running:  # sent while a turn runs: it steers that turn
+            say(sid, REPORT.format("steered: " + text.splitlines()[-1]))
+            send({"id": running.pop(sid), "result": {"stopReason": "end_turn"}})
+            send({"id": m["id"], "result": {"stopReason": "end_turn"}})
+        elif "SLOW" in text:
+            update(sid, {"sessionUpdate": "plan", "entries": [{"content": "write page", "status": "completed", "priority": "high"},
+                                                               {"content": "check page", "status": "pending", "priority": "high"}]})
+            update(sid, {"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Write index.html", "kind": "edit", "status": "pending",
+                         "locations": [{"path": "C:/w/index.html"}]})
+            running[sid] = m["id"]
+        elif "PERMISSION" in text:
+            questions += 1
+            asked[questions] = (sid, m["id"], "SILENT" in text)
+            send({"id": questions, "method": "session/request_permission", "params": {"sessionId": sid, "toolCall": {
+                "toolCallId": "t2", "title": "Run npm install", "kind": "execute", "rawInput": {"command": "npm install"}}, "options": [
+                {"optionId": "allow-once", "name": "Allow", "kind": "allow_once"}, {"optionId": "allow-always", "name": "Always", "kind": "allow_always"},
+                {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"}]}})
+        elif "quota note" in text:
+            say(sid, "Added the quota usage column.")
+            send({"id": m["id"], "result": {"stopReason": "end_turn"}})
+        elif "QUOTA ERROR" in text:
+            send({"id": m["id"], "error": {"code": -32000, "message": "RESOURCE_EXHAUSTED: quota exceeded"}})
+        elif "QUOTA" in text:
+            say(sid, "\nYour AI credits balance is too low to continue.\n")
+            send({"id": m["id"], "result": {"stopReason": "end_turn"}})
+        else:
+            update(sid, {"sessionUpdate": "tool_call", "toolCallId": "t0", "title": "Run update_steps", "kind": "other", "status": "pending"})
+            update(sid, {"sessionUpdate": "tool_call", "toolCallId": "t3", "title": "Write notes.md", "kind": "edit", "status": "pending",
+                         "locations": [{"path": "C:/w/notes.md"}, {"path": sys.argv[1]}]})
+            say(sid, "Done. ")
+            say(sid, REPORT.format("made it: " + text.splitlines()[-1][:60]))
+            send({"id": m["id"], "result": {"stopReason": "end_turn"}})
+'''
+acp_dir = Path(tempfile.mkdtemp(prefix="jarvis-acp-"))
+(acp_dir / "fake_acp.py").write_text(FAKE_ACP, encoding="utf-8")
+acp_log = acp_dir / "received.jsonl"
+worker.COMMAND = [sys.executable, "-I", str(acp_dir / "fake_acp.py"), str(acp_log)]
+worker.quota = lambda: {"left": 0.4, "reset": "2026-12-13T14:16:05Z"}
+events, real_event = [], core.event
+core.event = events.append
+
+def until(check, secs=10):
+    end = time.time() + secs
+    while not check() and time.time() < end:
+        time.sleep(0.05)
+    return check()
+
+def received(method):
+    return [m for m in map(json.loads, acp_log.read_text(encoding="utf-8").splitlines()) if m.get("method") == method]
+
+# a job: the brief, the worker's rules, low effort and accept-edits go to agy; its report comes back as an event and is saved
+out = tools.worker(action="start", task="Write a notes file", context="for the test", done_when="notes.md exists", folder="notes-test")
+assert out.startswith(f"Started job w1 on the Antigravity CLI in {core.WORK / 'notes-test'} (effort low)"), out
+assert until(lambda: events) and "ended: done" in events[0] and "made it: Done when: notes.md exists" in events[0]
+assert f"on disk: {acp_log}; not on disk now: C:/w/notes.md" in events[0]  # the application checks the files it names
+saved = json.loads((worker.JOBS / "w1.json").read_text(encoding="utf-8"))
+assert saved["status"] == "done" and saved["files"] == ["C:/w/notes.md", str(acp_log)] and "_text" not in saved and "STATUS: done" in saved["report"]
+assert "update_steps" not in str(saved["steps"]), saved["steps"]  # agy's plan bookkeeping is not a step
+new = received("session/new")[0]["params"]
+assert new["cwd"] == str(core.WORK / "notes-test") and "STATUS: done | failed | needs_input" in new["_meta"]["antigravity"]["systemPrompt"]["append"]
+assert received("session/set_config_option")[0]["params"]["value"] == "low" and received("session/set_mode")[0]["params"]["modeId"] == "accept-edits"
+brief = received("session/prompt")[0]["params"]["prompt"][0]["text"]
+assert brief.startswith("[JARVIS job w1]\nGoal: Write a notes file\nContext: for the test\nWork folder: ") and brief.endswith("Done when: notes.md exists")
+
+# a running job: the same goal again is not a second job; a message steers it; status shows its plan and steps
+events.clear()
+assert tools.worker(action="start", task="SLOW build a page", effort="medium").startswith("Started job w2")
+assert until(lambda: worker._jobs["w2"]["status"] == "running" and worker._jobs["w2"]["steps"])
+assert "Already running as job w2" in tools.worker(action="start", task="slow  build a PAGE")
+assert "plan 1/2 steps done" in tools.worker(action="status") and "Write index.html" in tools.worker(action="status", job="2")
+assert "joins the running work" in tools.worker(action="message", job="w2", task="Make the title blue")
+assert until(lambda: events) and worker._jobs["w2"]["status"] == "done" and "steered: Make the title blue" in worker._jobs["w2"]["report"]
+assert received("session/set_config_option")[-1]["params"]["value"] == "medium"
+
+# cancel: the turn ends as cancelled, and no report is spoken (the user already knows)
+events.clear()
+tools.worker(action="start", task="SLOW second page")
+assert until(lambda: worker._jobs["w3"]["status"] == "running" and worker._jobs["w3"]["steps"])
+assert tools.worker(action="cancel", job="w3") == "Stopping job w3."
+assert until(lambda: worker._jobs["w3"]["status"] == "cancelled") and not events and "not running" in tools.worker(action="cancel", job="w3")
+
+# approvals follow the Hifazat mode: risky + Nahi refuses the command, "never ask" allows it; never "always"
+core.settings["mode"], asked[:], approve[0] = "risky", [], False
+tools.worker(action="start", task="PERMISSION install packages")
+assert until(lambda: events) and "permission reject-once" in worker._jobs["w4"]["report"] and "npm install" in asked[-1]
+core.settings["mode"], events[:] = "none", []
+tools.worker(action="start", task="PERMISSION again")
+assert until(lambda: events) and "permission allow-once" in worker._jobs["w5"]["report"]
+core.settings["mode"], asked[:], events[:] = "risky", [], []
+tools.worker(action="start", task="PERMISSION SILENT refused")  # after a Nahi the worker stops without a report: JARVIS asks the user
+assert until(lambda: events) and worker._jobs["w6"]["status"] == "needs_input" and "refused the worker's request: Run npm install" in events[0]
+asked[:] = []
+
+# CLI only: no SDK keys. A mid-job quota failure must say when the allowance refills.
+events.clear()
+tools.worker(action="start", task="QUOTA job")
+assert until(lambda: events) and worker._jobs["w7"]["status"] == "failed"
+assert "allowance is used up" in events[0] and worker.local_time(worker.quota()["reset"]) in events[0], events[0]
+worker.quota = lambda: {"left": 0, "reset": "2026-12-13T14:16:05Z"}
+assert "allowance is used up until" in tools.worker(action="start", task="anything") and "w8" not in worker._jobs
+worker.quota = lambda: {"left": 0.4, "reset": ""}
+
+# finished work continues in its own conversation, also after the agy process was closed (resumed, not replayed)
+worker._acp.close()
+events.clear()
+assert "continues with your message" in tools.worker(action="message", job="w1", task="Add a title")
+assert until(lambda: events) and worker._jobs["w1"]["status"] == "done" and "made it: Add a title" in worker._jobs["w1"]["report"]
+assert received("session/resume")[-1]["params"]["sessionId"] == worker._jobs["w1"]["session"]
+assert tools.worker(action="fly").startswith("Error: action must be") and "effort must be" in tools.worker(action="start", task="x", effort="max")
+assert "no job w99" in tools.worker(action="message", job="w99", task="hi") and "task is empty" in tools.worker(action="start", task="  ")
+
+# A second request reserves the goal while the first one is still checking quota.
+def overlapping_pick(_):
+    with patch.object(worker, "pick", return_value=("cli", [])):
+        assert worker.start("SLOW concurrent job").startswith("Started job")
+    return "sdk", []
+
+events.clear()
+with patch.object(worker, "pick", overlapping_pick), patch.object(worker, "_begin") as begin:
+    assert worker.start("slow concurrent job").startswith("Already running")
+    assert until(lambda: begin.called) and begin.call_count == 1
+job = begin.call_args.args[0]
+def finish_during_pick(_):
+    worker._end(job, "done", "Finished during quota check")
+    return "cli", []
+
+with patch.object(worker, "pick", finish_during_pick), patch.object(worker, "_begin") as begin:
+    assert worker.start("slow concurrent job") == worker.describe(job)
+    assert not begin.called and len(events) == 1
+events.clear()
+
+# A steering prompt can complete after an earlier quota error. A cancellation during the fallback check still wins.
+job.update(status="running", backend="sdk", _error="RESOURCE_EXHAUSTED")
+def cancel_during_selection(backend):
+    assert backend == "cli" and worker.cancel(job["id"]).startswith("Stopping")
+    return ""
+
+with patch.object(worker, "unready", cancel_during_selection):
+    worker._finish(job, "end_turn")
+assert job["status"] == "cancelled" and not job.get("handed_over") and not events
+
+# Both backends: keep the real SDK configuration, session and response handling. Only replace the external agent.
+sdk = worker.antigravity
+sdk_calls = []
+
+class OfflineAgent:
+    def __init__(self, config):
+        self.config = config
+        self.conversation_id = config.conversation_id or "01234567-89ab-4cde-8012-3456789abcde"
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        pass
+
+    async def chat(self, text):
+        sdk_calls.append((self.config, text))
+        async def chunks():
+            if "SDK limit" not in text:
+                reply = "Ji." if self.config.model.name == "test-chat" else "STATUS: done\nSUMMARY: SDK finished"
+                yield sdk.types.Text(step_index=1, text=reply)
+        reason = sdk.types.StopReason
+        return SimpleNamespace(chunks=chunks(), stop_reason=reason.QUOTA_EXHAUSTED if "SDK limit" in text else reason.UNSPECIFIED,
+                               usage_metadata=None)
+
+def finish_job(goal, backend=""):
+    events.clear()
+    out = tools.worker(action="start", task=goal, folder="handover", backend=backend)
+    assert out.startswith("Started job "), out
+    job = worker._jobs[out.split()[2]]
+    assert until(lambda: events) and len(events) == 1 and job["id"] in events[0], (out, events)
+    return job
+
+if sdk.Agent:
+    with (patch.object(sdk, "Agent", OfflineAgent), patch.object(core, "KEYS", ["offline"]),
+          patch.object(sdk, "WORK_MODELS", ["test-worker"]), patch.object(sdk, "_resting", {}), patch.object(sdk, "_rested", {})):
+        with patch.object(worker, "COMMAND", None), patch.object(worker, "exe", return_value="agy"), patch.object(worker, "account", side_effect=OSError):
+            assert worker.status()["cli_error"] and worker.pick()[0] == "sdk"
+
+        # The SDK is ready. A mention of quota, a refusal or a cancellation must never start it.
+        prompts = len(received("session/prompt"))
+        assert sdk.status()["ready_work"] and finish_job("quota note")["status"] == "done"
+        job = finish_job("PERMISSION SILENT credit warning")
+        assert job["status"] == "needs_input" and "refused" in events[0]
+        events.clear()
+        out = tools.worker(action="start", task="SLOW credit warning")
+        job = worker._jobs[out.split()[2]]
+        assert until(lambda: job["steps"]) and tools.worker(action="cancel", job=job["id"]).startswith("Stopping")
+        assert until(lambda: job["status"] == "cancelled") and not events
+        assert len(received("session/prompt")) == prompts + 3 and not sdk_calls
+
+        prompts = len(received("session/prompt"))
+        with patch.object(worker, "quota", return_value={"left": 0, "reset": ""}):
+            job = finish_job("CLI unavailable before start")
+            assert job["backend"] == "sdk" and job["status"] == "done" and not job.get("handed_over")
+        assert len(received("session/prompt")) == prompts and len(sdk_calls) == 1
+
+        job = finish_job("QUOTA midway")
+        assert job["backend"] == "sdk" and job["status"] == "done" and job["handed_over"]
+        assert job["id"] not in worker._sessions.values()
+        config, brief = sdk_calls[-1]
+        assert job["id"] in brief and job["folder"] in brief and "Antigravity CLI" in brief and config.conversation_id is None
+        events.clear()
+        tools.worker(action="message", job=job["id"], task="Continue")
+        assert until(lambda: events) and job["status"] == "done" and sdk_calls[-1][0].conversation_id == job["session"]
+        assert len(received("session/prompt")) == prompts + 1 and len(sdk_calls) == 3
+
+        job = finish_job("QUOTA ERROR")
+        assert job["backend"] == "sdk" and job["status"] == "done" and job["handed_over"]
+        job = finish_job("SDK limit", backend="sdk")
+        assert job["backend"] == "cli" and job["status"] == "done" and job["handed_over"]
+        assert "Antigravity SDK" in received("session/prompt")[-1]["params"]["prompt"][0]["text"]
+        assert not sdk.status()["ready_work"] and sdk.status()["ready_chat"]
+        with patch.object(sdk, "_resting", {(1, "test-worker"): time.time() + 600, (1, "other"): time.time() + 30}):
+            assert "10 minutes" in sdk.why_unavailable(sdk.WORK_MODELS)
+
+        # No ping-pong when both fail. The handover flag survives saving the job.
+        sdk._resting.clear()
+        job = finish_job("QUOTA and SDK limit")
+        assert job["status"] == "failed" and job["backend"] == "sdk" and "at its limit" in events[0]
+        assert json.loads((worker.JOBS / f"{job['id']}.json").read_text(encoding="utf-8"))["handed_over"]
+        assert len(received("session/prompt")) == prompts + 4 and len(sdk_calls) == 6
+
+        # A second key resumes the same SDK conversation without replaying the brief or involving the CLI.
+        with patch.object(core, "KEYS", ["first", "second"]), patch.object(sdk, "_resting", {}):
+            job = finish_job("SDK limit with backup key", backend="sdk")
+            assert job["backend"] == "sdk" and job["status"] == "done" and not job.get("handed_over")
+            assert len(sdk_calls) == 8 and len(received("session/prompt")) == prompts + 4
+            assert [c.api_key for c, _ in sdk_calls[-2:]] == ["first", "second"]
+            assert sdk_calls[-1][0].conversation_id == job["session"] and sdk_calls[-1][1] == sdk.CONTINUE
+
+        # The chat brain uses its own model and falls back on the same turn if the SDK runs out.
+        with patch.dict(core.settings, brain="antigravity"), patch.object(core, "MODELS", ["test-chat"]):
+            chat = Agent()
+            client, requests = scripted(types.Part.from_text(text="Classic reply."))
+            chat.clients = [client]
+            try:
+                assert chat.on_engine() and chat.ask("Salam")[1] == "Ji." and not requests
+                assert chat.ask("SDK limit")[1] == "Classic reply." and len(requests) == 1
+                assert "SDK limit" in requests[0] and not chat.on_engine()
+            finally:
+                chat.engine.close()
+else:
+    print("SDK checks skipped: google-antigravity unavailable")
+
+# a job that was running when JARVIS closed shows as interrupted after a restart
+(worker.JOBS / "w50.json").write_text(json.dumps(worker._jobs["w1"] | {"id": "w50", "status": "running"}), encoding="utf-8")
+worker._load()
+assert worker._jobs["w50"]["status"] == "interrupted" and worker.recent()[0]["id"] == "w50"
+worker._acp.close()
+worker.COMMAND, worker.quota, core.event = None, real_quota, real_event
 print("offline checks passed")
 
 if LIVE:
+    core.KEYS = live_keys
     from PIL import Image, ImageDraw, ImageFont
     core.confirm = lambda command: not re.search(r"(?i)\b(remove|del|rm|erase|set|new|move|rename|stop|start|invoke|iex|format|out-file)\b|>", command)  # live: read-only commands only
     a = Agent()

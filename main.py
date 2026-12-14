@@ -2,7 +2,7 @@
 import base64, os, queue, re, threading, time
 from pathlib import Path
 import webview
-from jarvis import core, reminders, tools, voice
+from jarvis import core, reminders, tools, voice, worker
 from jarvis.agent import Agent
 
 HEARD = core.ROOT / "heard"
@@ -25,6 +25,8 @@ class Api:
         threading.Thread(target=self._speaker, daemon=True).start()
         threading.Thread(target=self._clock, daemon=True).start()
         threading.Thread(target=voice.warm, daemon=True).start()  # the voice's Gemini clients take ~1 s each to make
+        if self._agent.on_engine():
+            self._agent.engine.warm()  # the Antigravity engine takes ~2.5 s to start: not on the first question
         if core.settings["handsfree"]:
             self.set("handsfree", True)
 
@@ -79,6 +81,12 @@ class Api:
         if key == "handsfree" and value and not (self._handsfree_thread and self._handsfree_thread.is_alive()):
             self._handsfree_thread = threading.Thread(target=self._handsfree, daemon=True)
             self._handsfree_thread.start()
+        if key == "brain":
+            core.log("sys", f"Dimagh: {'Antigravity SDK' if value == 'antigravity' else 'classic (JARVIS ka apna loop)'}")
+            if self._agent.on_engine():
+                self._agent.engine.warm()
+        if key == "worker_backend":
+            core.log("sys", f"Worker ka pehla raasta: {value}")
 
     def memory_text(self):
         return core.MEMORY.read_text(encoding="utf-8") if core.MEMORY.exists() else tools.MEMORY_HEAD
@@ -95,6 +103,34 @@ class Api:
 
     def open_folder(self, name=""):
         os.startfile(core.DATA / name)
+
+    # Settings > Antigravity: the brain, and the background worker on its two backends
+    def worker_status(self):
+        return worker.status() | {"on": core.settings["worker"], "effort": core.settings["worker_effort"], "brain": core.settings["brain"],
+                                  "engine_on": self._agent.on_engine()}
+
+    def worker_connect(self):
+        threading.Thread(target=worker.connect, daemon=True).start()  # install and sign-in take minutes; steps come as events
+
+    def worker_switch(self):
+        threading.Thread(target=worker.switch_account, daemon=True).start()  # sign out, then the browser sign-in for another account
+
+    def worker_code(self, code):
+        worker.send_code(code)
+
+    def worker_open(self, url):
+        if str(url).startswith("https://"):  # only a web link: startfile would also run a program path
+            os.startfile(url)
+
+    def worker_disconnect(self):
+        worker.logout()
+        self.set("worker", False)
+
+    def worker_jobs(self):
+        return worker.recent()
+
+    def worker_cancel(self, key):
+        return worker.cancel(key)
 
     def reset(self):
         self._agent.reset()
@@ -247,8 +283,12 @@ class Api:
 if __name__ == "__main__":
     if not core.KEYS:
         raise SystemExit("GEMINI_API_KEY missing: add it to .env")
-    window = webview.create_window("JARVIS", str(Path(__file__).parent / "jarvis" / "ui" / "index.html"), js_api=Api(),
+    api = Api()
+    window = webview.create_window("JARVIS", str(Path(__file__).parent / "jarvis" / "ui" / "index.html"), js_api=api,
                                    width=1360, height=820, min_size=(1100, 680), background_color="#0b0d12")
     window.events.loaded += lambda: core.attach(window.run_js)
-    core.log("sys", f"JARVIS ready · {', '.join(core.MODELS)} · {len(core.KEYS)} keys · local {core.LOCAL_MODEL} · {len(tools.ALL)} tools")
+    core.log("sys", f"JARVIS ready · {', '.join(core.MODELS)} · {len(core.KEYS)} keys · local {core.LOCAL_MODEL} · {len(tools.ALL)} tools"
+                    f" · dimagh {'Antigravity SDK' if api._agent.on_engine() else 'classic'}")
     webview.start(http_server=True)
+    if api._agent.engine:
+        api._agent.engine.close()  # the engine's process ends with JARVIS

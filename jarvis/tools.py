@@ -1,9 +1,10 @@
 """JARVIS's tools. Gemini (and the local model) read each docstring and the type hints as the tool's description."""
-import fnmatch, functools, json, os, re, shutil, subprocess, threading, time, urllib.error, urllib.request, zipfile
+import fnmatch, functools, io, json, mimetypes, os, re, shutil, subprocess, threading, time, urllib.error, urllib.request, zipfile
 from pathlib import Path
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, unquote, urlparse
 from xml.etree import ElementTree
 from . import core, reminders, screen
+from . import worker as background
 
 vision = None  # set by Agent: vision(data, question, mime="image/jpeg") -> answer
 search = None  # set by Agent: search(query) -> a short answer with its sources, by Gemini's Google Search
@@ -54,6 +55,18 @@ def resolve(path):
     return p if p.is_absolute() else core.HOME / p
 
 
+URL = re.compile(r"https?://[^\s<>\"'`)\]]+")
+_seen_urls = {}  # every URL in a tool result or a user message, oldest first
+
+
+def note_urls(text):
+    """Remember the URLs in text, so download can tell a real link from one the model made up (seen 2026-12-11: invented image links)."""
+    for url in URL.findall(text or ""):
+        _seen_urls[url.rstrip(".,;:'")] = None
+    while len(_seen_urls) > 5000:
+        del _seen_urls[next(iter(_seen_urls))]
+
+
 def tool(fn):
     """Show every call and its result in the live log; errors go back to Gemini as text so it can react."""
     @functools.wraps(fn)
@@ -64,6 +77,7 @@ def tool(fn):
             out = fn(*args, **kwargs)
         except Exception as e:
             out = f"Error: {e}"
+        note_urls(out)
         core.log("err" if out.startswith("Error") else "tool", f"→ {out.splitlines()[0][:120] if out else '(empty)'}  ({time.time() - start:.2f}s)")
         return out
     return run
@@ -71,7 +85,7 @@ def tool(fn):
 
 @tool
 def list_folder(folder: str) -> str:
-    """List the files and folders inside a folder. Takes a full path or a path inside the user's home, like 'Downloads' or 'Documents/notes'; shows size and date modified."""
+    """List the files and folders inside a folder, with size and date modified. Takes a full path or a path relative to the user's home folder."""
     base, rows = resolve(folder), []
     for e in sorted(os.scandir(base), key=lambda e: (e.is_file(), e.name.lower())):
         try:
@@ -187,7 +201,7 @@ def write_file(file: str, content: str) -> str:
 
 @tool
 def find_files(name: str, folder: str = "~") -> str:
-    """Find files or folders by name. Searches inside folder (default: the user's home); name is part of a name like 'invoice' or a pattern like '*.pdf'."""
+    """Find files or folders by name inside folder (default: the user's home folder). name is part of a name, or a wildcard pattern with * and ?."""
     pattern = name if any(c in name for c in "*?[") else f"*{name}*"
     hits, deadline = [], time.time() + 10
     for root, dirs, files in os.walk(resolve(folder)):
@@ -200,7 +214,7 @@ def find_files(name: str, folder: str = "~") -> str:
 
 @tool
 def open_item(target: str) -> str:
-    """Open a file, folder or app. Give a path or an app name like 'notepad', 'calc' or 'Downloads'."""
+    """Open a file, folder or application, as a double-click would. Give a path, or an application name that Windows can start."""
     path = resolve(target)
     item = str(path) if path.exists() else target
     if Path(item).suffix.lower() in RUNS_CODE and not core.allowed(f"Open {item}"):
@@ -211,7 +225,7 @@ def open_item(target: str) -> str:
 
 @tool
 def open_chrome(url_or_search: str) -> str:
-    """Open a website or a Google search in the user's own Chrome, for the user to look at. Give a URL like 'youtube.com' or the words to search. To read or use a page yourself, use browser instead."""
+    """Show a website or a Google search to the user in their own Chrome. Give a URL, a domain or search words. To read or operate a page yourself, use browser."""
     url = web_address(url_or_search).replace('"', "%22")  # a raw quote would break out of the argument
     os.startfile("chrome", arguments=f'"{url}"')
     return f"Opened Chrome: {url}"
@@ -219,7 +233,7 @@ def open_chrome(url_or_search: str) -> str:
 
 @tool
 def screenshot(question: str = "What is on the screen?") -> str:
-    """Look at the user's screen and answer a question about it. Covers all monitors; ask things like 'what does this error say?' or 'which apps are open?'."""
+    """Look at the user's screen (all monitors) and answer a question about what is shown on it."""
     return vision(screen.grab(), question)
 
 
@@ -228,9 +242,10 @@ COMMAND_WAIT = 120  # seconds
 
 @tool
 def run_command(command: str) -> str:
-    """Run a PowerShell command on the user's Windows PC. Use it only when the other tools can't do the job (system info, processes, network, moving or deleting files, installing, running code); the user may be asked to approve it first.
-    It waits until the command finishes (at most 2 minutes), so start anything that keeps running, such as an app, a script with a window
-    or a server, with Start-Process (for example Start-Process python 'app.py'): it then runs on its own and you can go on."""
+    """Run a PowerShell command on the user's Windows PC, when no other tool can do the job (system information, processes, network,
+    moving or deleting files, installing software, running code); the user may be asked to approve it first.
+    It waits for the command to finish (at most 2 minutes), so launch anything long-running (an application, a script with a window,
+    a server) with Start-Process: it then runs independently and you can continue."""
     if not core.allowed(command, risky=not read_only(command)):
         return NO
     script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $ProgressPreference = 'SilentlyContinue'\n" + command
@@ -241,7 +256,8 @@ def run_command(command: str) -> str:
         out = p.communicate(timeout=COMMAND_WAIT)[0]
     except subprocess.TimeoutExpired:  # an app window it opened holds the output pipe: stop waiting, but leave the app open
         return f"Still running after {COMMAND_WAIT} s, left running (an app window or a server?). If it should have finished, it may be stuck."
-    return clip(out.strip() or f"(no output, exit code {p.returncode})")
+    out = out.strip()
+    return clip(out + (f"\n(exit code {p.returncode})" if p.returncode else "")) if out else f"(no output, exit code {p.returncode})"
 
 
 _playwright = _page = None
@@ -266,6 +282,14 @@ def _browser():
         _page = context.pages[0] if context.pages else context.new_page()
         _page.set_default_timeout(10_000)
     return _page
+
+
+# the pictures on screen, largest first, with the link to each (a page's own text never shows image links)
+IMAGES_JS = r"""() => [...document.images].filter(i => { const r = i.getBoundingClientRect(), src = i.currentSrc || i.src;
+    return r.width >= 100 && r.height >= 100 && r.bottom > 0 && r.top < innerHeight && /^https?:/.test(src); })
+  .sort((a, b) => b.naturalWidth * b.naturalHeight - a.naturalWidth * a.naturalHeight).slice(0, 15)
+  .map((i, n) => `[${n + 1}] ${(i.alt || i.title || '').trim().replace(/\s+/g, ' ').slice(0, 90) || '(no description)'} · ${i.naturalWidth}x${i.naturalHeight} · ${i.currentSrc || i.src}`)
+  .join('\n')"""
 
 
 # a captcha the user must solve: a visible reCAPTCHA/hCaptcha/Cloudflare box, Cloudflare's wait page or Google's "unusual traffic" page
@@ -295,7 +319,8 @@ def browser(action: str, target: str = "", text: str = "", enter: bool = False) 
     """Use a Chrome window yourself: read pages, click, fill in forms, check a website. Actions:
     open (target = URL or words to search), read (text and numbered buttons/links/fields on screen), click (target = [number] from read, or visible text),
     type (target = field number; text = what to type; enter=True presses Enter after), screenshot (text = question about how the page looks),
-    scroll (target = up or down), back. open, click, scroll and back return the page like read does."""
+    scroll (target = up or down), back, images (the pictures on screen with their links, largest first; save one with download).
+    open, click, scroll and back return the page like read does."""
     page = _browser()
     if action == "open":
         page.goto(web_address(target))
@@ -319,8 +344,12 @@ def browser(action: str, target: str = "", text: str = "", enter: bool = False) 
         page.go_back()
     elif action == "screenshot":
         return vision(page.screenshot(type="jpeg", quality=70), text or "Describe this page briefly.")
+    elif action == "images":
+        found = page.evaluate(IMAGES_JS)
+        return (f"Pictures on screen, largest first ({page.url}):\n{found}" if found else
+                "No pictures on screen yet: scroll, or click a result to open its full-size view, then ask again.")
     elif action != "read":
-        return "Error: action must be open, read, click, type, screenshot, scroll or back."
+        return "Error: action must be open, read, click, type, screenshot, scroll, back or images."
     return _read(page)
 
 
@@ -341,27 +370,137 @@ def _tavily(path, body):
     raise OSError(error)
 
 
+RECENT = ("day", "week", "month", "year")
+# said at the moment the brain decides, so it doesn't answer from a stale summary (search ranks by relevance, not by date)
+VERIFY = ("\n\nThese are secondary extracts and may be outdated. If the answer rests on a version, date, figure, price, rule or technical detail, "
+          "read the authoritative page (the owner's official site, documentation, release notes or registry entry) with read_file before answering.")
+
+
 @tool
-def web_search(query: str, show: bool = False) -> str:
-    """Search the internet for anything current, or any fact you aren't sure of: news, prices and rates, weather, scores, latest versions,
-    how-tos. Runs in the background and returns a short answer with the top results; read a whole page with read_file and its URL.
+def web_search(query: str, show: bool = False, recent: str = "", site: str = "", thorough: bool = False, images: bool = False) -> str:
+    """Search the web for current information or any fact you are not certain of. Runs in the background and returns the search
+    service's summary with the top sources (title, date when known, URL, extract); read a source in full with read_file and its URL.
+    recent: day, week, month or year keeps only pages from that period. site: a domain, to search within that website only.
+    thorough=True: a deeper search with longer extracts per source; slower, for questions that short extracts do not settle.
+    images=True: also find pictures, each with the page it comes from, a description of what it shows and its link for download.
     show=True: search in JARVIS's Chrome window instead, for the user to watch; the window stays open, so you can go on in it with browser."""
+    recent, site = recent.strip().lower(), re.sub(r"^\w+://|[/?#].*$", "", site.strip().lower())  # a URL given as site keeps its domain
+    if recent and recent not in RECENT:
+        return "Error: recent must be day, week, month or year, or left empty."
+    if site and not re.fullmatch(r"[\w-]+(\.[\w-]+)+", site):
+        return f"Error: site must be a domain name, not '{site}'."
+    words = f"site:{site} {query}" if site else query  # Google's own way of saying the same filters
     if not show:
+        body = {"query": query, "max_results": 5, "include_answer": True}
+        body |= {"time_range": recent} if recent else {}
+        body |= {"include_domains": [site]} if site else {}
+        body |= {"search_depth": "advanced", "chunks_per_source": 3} if thorough else {}
+        body |= {"include_images": True, "include_image_descriptions": True} if images else {}
         try:
-            r = _tavily("/search", {"query": query, "max_results": 5, "include_answer": True})
-            lines = [f"Answer drawn from these results: {r['answer']}"] if r.get("answer") else []
-            lines += [f"\n[{n}] {x.get('title')} - {x.get('url')}\n{(x.get('content') or '').strip()}" for n, x in enumerate(r.get("results") or [], 1)]
-            return clip("\n".join(lines), 6000) if lines else f"Nothing found on the web for '{query}'. Try other words."
+            r = _tavily("/search", body)
+            lines = [f"Search service's summary (secondary; check it against the sources): {r['answer']}"] if r.get("answer") else []
+            pictures = [x if isinstance(x, dict) else {"url": x} for x in r.get("images") or []]
+            if images and pictures:  # before the results, so clipping never cuts the links
+                lines.append("\nPictures (from page · what it shows · link):")
+                lines += [f"[p{n}] {x.get('title') or '?'} · {x.get('description') or 'not described'} · {x['url']}" for n, x in enumerate(pictures, 1)]
+            for n, x in enumerate(r.get("results") or [], 1):
+                date = f" ({x['published_date']})" if x.get("published_date") else ""
+                lines.append(f"\n[{n}] {x.get('title')}{date} - {x.get('url')}\n{(x.get('content') or '').strip()}")
+            if not lines:
+                return f"Nothing found on the web for '{words}'. Try other words or filters."
+            return clip("\n".join(lines).strip(), 10000 if thorough else 6000) + VERIFY
         except OSError as e:  # Tavily down or offline: Gemini's own Google Search (paid keys only), then the Chrome window
             core.log("err", f"Web search: {e}")
             try:
-                return search(query)
+                return search(words + (f" (only pages from the past {recent})" if recent else ""))
             except RuntimeError:
                 pass
+    url = web_address(words)
+    if recent and url.startswith("https://www.google.com/search?"):
+        url += "&tbs=qdr:" + recent[0]  # Google's time filter: d, w, m or y
     page = _browser()  # here the user sees the search and can solve a captcha
-    page.goto(web_address(query))
+    page.goto(url)
     page.bring_to_front()
     return _read(page)
+
+
+DOWNLOAD_LIMIT = 300_000_000  # bytes
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) JARVIS/2.4 (personal desktop assistant)"  # some sites refuse a bare script
+IMAGE_KINDS = {"JPEG": ".jpg", "PNG": ".png", "GIF": ".gif", "WEBP": ".webp", "BMP": ".bmp", "TIFF": ".tif", "ICO": ".ico", "AVIF": ".avif"}
+
+
+def _file_name(name, url, kind):
+    stem = name.strip() or unquote(Path(urlparse(url).path).name) or "download"
+    stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", stem).strip(" .")[:120] or "download"
+    ext = Path(stem).suffix.lower() if 1 < len(Path(stem).suffix) <= 6 else ""
+    guess = mimetypes.guess_extension(kind) if kind != "application/octet-stream" else None
+    return (stem[:-len(ext)] if ext else stem), ext or guess or ""
+
+
+def _free_path(folder, stem, ext):
+    path, n = folder / f"{stem}{ext}", 2
+    while path.exists():
+        path, n = folder / f"{stem} ({n}){ext}", n + 1
+    return path
+
+
+@tool
+def download(url: str, name: str = "") -> str:
+    """Save a file from the web (picture, document, archive, installer) in JARVIS's Downloads folder.
+    url must come from a search result, a page you read or the user: links typed from memory are refused, because they often do not exist
+    or lead to something else. For pictures, find them first with web_search images=True, or browser images.
+    name: what to call the file; its extension follows the file's real type. For a picture the result says what it actually shows:
+    check that against the request before you report success."""
+    url = url.strip()
+    if url not in _seen_urls:
+        return ("Error: this link did not appear in any search result, page or message, so it was not downloaded. "
+                "Find the file first (web_search, with images=True for pictures, or browser), then download a link from those results.")
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
+    with urllib.request.urlopen(request, timeout=30) as r:
+        kind = r.headers.get_content_type()
+        if kind in ("text/html", "application/xhtml+xml"):
+            return "Error: this link opens a web page, not a file. Open the page with browser and download the file's own link."
+        stem, ext = _file_name(name, url, kind)
+        core.DOWNLOADS.mkdir(parents=True, exist_ok=True)
+        part, size = core.DOWNLOADS / f".{stem}.part", 0
+        try:
+            with part.open("wb") as f:
+                while chunk := r.read(1 << 16):
+                    size += len(chunk)
+                    if size > DOWNLOAD_LIMIT:
+                        raise ValueError(f"the file is over {DOWNLOAD_LIMIT // 1_000_000} MB; open the link in Chrome for the user instead")
+                    f.write(chunk)
+        except BaseException:
+            part.unlink(missing_ok=True)
+            raise
+    if not size:
+        part.unlink()
+        return "Error: the link sent an empty file."
+    try:
+        from PIL import Image
+        with Image.open(part) as img:
+            fmt, (w, h) = img.format, img.size
+            preview = img.convert("RGB")
+            preview.thumbnail((1024, 1024))
+            jpeg = io.BytesIO()
+            preview.save(jpeg, "JPEG", quality=85)
+    except Exception:  # not a picture Pillow knows
+        if kind.startswith("image/"):
+            part.unlink()
+            return "Error: the link claims to be a picture but the data is not a readable image. Choose another picture."
+        fmt = None
+    if fmt:
+        ext = IMAGE_KINDS.get(fmt, ext or ".img")
+    path = _free_path(core.DOWNLOADS, stem, ext)
+    part.replace(path)
+    if not fmt:
+        return f"Saved {path} ({kind}, {size / 1_000_000:.1f} MB)."
+    try:
+        shows = vision(jpeg.getvalue(), "In one sentence, describe what this picture shows: the main subject, what it looks like, and the setting. "
+                                        "Do not guess anyone's identity; mention a name only if it is written in the picture.")
+    except Exception as e:
+        shows = f"(could not be checked: {e})"
+    return f"Saved {path} ({w}x{h} {fmt}, {size // 1024} KB). It shows: {shows.strip()}"
 
 
 # Memory: passwords, keys and card numbers never reach memory.md, even if the model tries to save them
@@ -391,7 +530,7 @@ MEMORY_HEAD = "<!-- JARVIS ki pakki memory. JARVIS khud bhi likhta hai, aap bhi 
 @tool
 def memory(action: str, note: str = "") -> str:
     """Your long-term memory of the user, in memory.md; what is in it comes with every message, and the user can edit it in Settings.
-    add: save one lasting fact, habit or preference as one short line (like "Chai bina cheeni peete hain"). remove: delete the lines that contain note.
+    add: save one lasting fact, habit or preference as one concise line. remove: delete the lines that contain note.
     Save only what will still matter in later conversations, without asking: not one-off details, not what is already there.
     Passwords, keys and card numbers are hidden automatically."""
     note, path = " ".join(note.split()), core.MEMORY
@@ -421,7 +560,7 @@ def memory(action: str, note: str = "") -> str:
 def reminder(action: str, when: str = "", text: str = "", repeat: str = "once") -> str:
     """Reminders and scheduled tasks: at the time you tell the user, or do the task; they last after a restart.
     add: when = local date and time 'YYYY-MM-DD HH:MM', worked out from the current time in the message ("in 10 minutes" = now + 10 min);
-    text = what to remind about or do ("namaz ka waqt", "tell the weather in Peshawar"); repeat = once, hourly, daily, weekdays or weekly.
+    text = what to remind the user of, or the task to carry out at that time; repeat = once, hourly, daily, weekdays or weekly.
     list: the upcoming ones. remove: text = the id or words from it."""
     try:
         if action == "add":
@@ -485,7 +624,7 @@ def _yt_download(url, audio):
 
 @tool
 def youtube(action: str, query: str = "") -> str:
-    """YouTube songs, naats, videos and podcasts. play: find the best match for query (words or a link) and play it in the user's Chrome;
+    """YouTube music, videos and podcasts. play: find the best match for query (words or a link) and play it in the user's Chrome;
     search: the top 5 results; download_video / download_audio (mp3): save it to JARVIS's Downloads folder in the background, and you get
     a message when it's done; pause: pause or resume whatever is playing; next: skip to the next track."""
     if action in ("pause", "next"):
@@ -533,9 +672,9 @@ def _aim(target):
 @tool
 def computer(action: str, target: str = "", text: str = "") -> str:
     """Use the user's screen like a person, with the mouse and keyboard: for desktop apps, dialogs and anything the other tools can't reach.
-    look: see the screen (target = a question, or empty for an overview). click, double_click, right_click, move: target = the thing,
-    described as it looks ("the blue Save button", "the search box at the top", "the second song in the list").
-    type: text = what to type where the cursor is. key: text = keys like "enter", "ctrl+s", "alt+tab", "win". scroll: target = up or down,
+    look: see the screen (target = a question, or empty for an overview). click, double_click, right_click, move: target = the element,
+    described by what is visible: its label or text, its kind (button, field, link, icon, list item) and, if needed, its position or colour.
+    type: text = what to type where the cursor is. key: text = a key or combination, keys joined with + (modifiers first). scroll: target = up or down,
     text = how many notches (default 5). drag: target = from where, text = to where.
     Look first, act, and look again after a step that matters. If the user moves the mouse, you are stopped: ask before going on."""
     if action == "look":
@@ -587,17 +726,48 @@ def computer(action: str, target: str = "", text: str = "") -> str:
     return out
 
 
+SAY_GAP = 20  # seconds between spoken updates: one per click flooded the voice and used up its daily quota (2026-12-11)
+_said = {"at": 0.0}
+
+
 @tool
 def say(message: str) -> str:
     """Say something to the user out loud right away while you keep working: your plan when a task starts, or a short update after a big step.
-    Put it in the same response as your next tool call so it costs no time. Not for your final answer."""
+    Put it in the same response as your next tool call so it costs no time. Not for your final answer.
+    Updates closer together than 20 seconds are not spoken."""
+    if time.time() - _said["at"] < SAY_GAP:
+        return "Not spoken: you gave an update moments ago. Speak again only after a real milestone; keep working."
+    _said["at"] = time.time()
     core.speak(message)
     return "Said. Keep working."
 
 
-ALL = [list_folder, read_file, write_file, find_files, open_item, open_chrome, web_search, youtube, browser, screenshot, computer,
-       run_command, memory, reminder, say]
-FEATURES = {"memory": "memory", "web_search": "search", "reminder": "reminders", "youtube": "youtube", "computer": "computer"}  # tool -> its switch
+@tool
+def worker(action: str, task: str = "", job: str = "", context: str = "", done_when: str = "", folder: str = "", effort: str = "",
+           backend: str = "") -> str:
+    """Your background worker (Google's Antigravity agent): hand it long work on files, code and the terminal, and stay free to talk.
+    start: task = the outcome wanted, in one or two sentences; context = the facts it needs from this conversation (it can't see it);
+    done_when = how the result will be checked; folder = where it works (a new name becomes a folder in the Work folder);
+    effort = low (default), medium or high; backend = cli (Antigravity CLI, the user's Google sign-in) or sdk (Antigravity SDK, the API
+    keys) only when the user names one, else empty: the application picks and switches by itself.
+    message: job = its id; task = a new instruction (it joins the running work) or the answer to its question (finished work continues).
+    cancel: job = its id. status: job = its id for details, or empty for the recent jobs.
+    A message comes by itself when a job finishes, fails or needs an answer: don't check on it unless the user asks."""
+    if action == "start":
+        return background.start(task, context, done_when, folder, effort, backend)
+    if action == "message":
+        return background.message(job, task)
+    if action == "cancel":
+        return background.cancel(job)
+    if action == "status":
+        return background.report(job)
+    return "Error: action must be start, message, cancel or status."
+
+
+ALL = [list_folder, read_file, write_file, find_files, open_item, open_chrome, web_search, download, youtube, browser, screenshot, computer,
+       run_command, memory, reminder, worker, say]
+FEATURES = {"memory": "memory", "web_search": "search", "reminder": "reminders", "youtube": "youtube", "computer": "computer",
+            "worker": "worker"}  # tool -> its switch
 
 
 def active():

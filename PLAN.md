@@ -1,6 +1,8 @@
 # JARVIS v2 — Plan
 
-> **Status (2026-12-11):** v2.4 (commit nahi hua): Phase 4 (A+B): pakki memory (JARVIS khud likhta hai, aap Settings mein badalte hain; password/key/card khud chhupte hain), reminders aur waqt pe kaam (restart ke baad bhi; band tha to "late" bata deta hai), waqt ka ehsaas (ghante bhar se zyada ghaib → do lafz, taqreer nahi), web search, PDF/Word/Excel (scanned PDF bhi), YouTube chalana + download (yt-dlp), computer use (mouse/keyboard, default band), `Documents\JARVIS Home` folder, poora Settings page (5 tab). v2.3 (commit `8b3532e`): Phase 3: "Jarvis ruko / bas karo / stop" se awaaz aur kaam rukta hai, hands-free kaam ke dauran bhi sunta hai, nayi baat purana kaam rokti hai, bina "Jarvis" wali begaani baat pe chup. Kaam ke beech bolta hai (`say`), files likhta hai (`write_file`), apna tool loop (beech mein key busy ho to kaam dobara nahi hota), poora jawab ek TTS request mein, mic ki awaz pe robot hilta hai, `jarvis.log`. v2.2: Stonic AI jaisi awaaz (Gemini 3.8 TTS), developer persona, captcha handling, naya chat panel. v2.1: Settings (3 command modes), voice mode (hands-free / push-to-talk), browser tool, local model fallback. `test_jarvis.py` (offline + `--live`) pass.
+> **13 Dec 2026 · Antigravity (Option C)** — Settings > Antigravity mein baat karne wala dimagh aur background worker alag chune jaate hain. Dimagh ke liye SDK default hai. SDK jawab na de sake to Classic usi sawal ko sambhalta hai. Worker ke liye Auto pehle CLI dekhta hai, phir SDK. Dono ke quota, cancel aur kaam jaari rakhne ke offline tests `test_jarvis.py` mein hain. Asli Google account aur API par is tabdeeli ki tasdeeq baqi hai.
+
+> **Status (2026-12-11):** Is round (commit nahi hua): **picture wala hadsa (22:28–22:33)**: JARVIS ne image links yaad se ghar liye, ek ladki ki tasveer ko "shah_rukh_khan.jpg" naam diya aur "sahi picture" kaha; har click pe bola. Fix: `download` tool (sirf woh link jo search/page/user se aaya; asli type se naam; tasveer ho to Gemini batata hai us mein kya hai), `web_search images=True`, `browser images`, 3 nakaam koshishon / dohrayi call pe agent ko note, `run_command` exit code batata hai, `say` 20 s mein ek dafa, prompt mein sachchai ke qaide. Live: Shah Rukh Khan aur billi ki tasveer 3-4 qadam mein, sahi. system prompt dobara likha (structured, bina misaalon ke; "Current information" ka aam tareeqa: search → asal source → primary/naya maano → code se pehle version aur docs), `web_search` mein `recent / site / thorough`, har search ke nateeje ke saath tasdeeq ki hidayat, tool descriptions aur Settings ke texts aam aur professional. Stonic ka muqabla: `refrences jarvis\stonic-analysis\10-feature-comparison.md`. v2.4 (commit `f7a5da3`): Phase 4 (A+B): pakki memory (JARVIS khud likhta hai, aap Settings mein badalte hain; password/key/card khud chhupte hain), reminders aur waqt pe kaam (restart ke baad bhi; band tha to "late" bata deta hai), waqt ka ehsaas (ghante bhar se zyada ghaib → do lafz, taqreer nahi), web search, PDF/Word/Excel (scanned PDF bhi), YouTube chalana + download (yt-dlp), computer use (mouse/keyboard, default band), `Documents\JARVIS Home` folder, poora Settings page (5 tab). v2.3 (commit `8b3532e`): Phase 3: "Jarvis ruko / bas karo / stop" se awaaz aur kaam rukta hai, hands-free kaam ke dauran bhi sunta hai, nayi baat purana kaam rokti hai, bina "Jarvis" wali begaani baat pe chup. Kaam ke beech bolta hai (`say`), files likhta hai (`write_file`), apna tool loop (beech mein key busy ho to kaam dobara nahi hota), poora jawab ek TTS request mein, mic ki awaz pe robot hilta hai, `jarvis.log`. v2.2: Stonic AI jaisi awaaz (Gemini 3.8 TTS), developer persona, captcha handling, naya chat panel. v2.1: Settings (3 command modes), voice mode (hands-free / push-to-talk), browser tool, local model fallback. `test_jarvis.py` (offline + `--live`) pass.
 > **Chalana:** `RUN.bat` pe double-click (ya `.venv\Scripts\python main.py`).
 > **Jagah:** `Documents\jarvis` · GitHub: `mrhidden313/jarvis` (sirf v2)
 > **Purana version (v1):** `Documents\jarvis 2\version 1\` — poori git history ke saath, sirf reference
@@ -19,31 +21,47 @@ Naya tool sirf tab aayega jab asal mein zaroorat pade.
 
 ---
 
-## 2. Tools — 15
+## 2. Tools — 17
 
 | # | Tool | Kaam | Hifazat |
 |---|------|------|---------|
-| 1 | `run_command` | PowerShell command; 2 min tak intezaar. App/window/server `Start-Process` se (warna JARVIS app band hone tak atka rehta tha, 2026-12-11) | Command mode ke mutabiq (neeche) |
+| 1 | `run_command` | PowerShell command; 2 min tak intezaar; fail ho to `(exit code N)` saath aata hai. App/window/server `Start-Process` se (warna JARVIS app band hone tak atka rehta tha, 2026-12-11) | Command mode ke mutabiq (neeche) |
 | 2 | `list_folder` | Folder mein kya hai (size, tareekh) | Sirf parhna |
 | 3 | `read_file` | Text file, aur PDF (scanned bhi: Gemini parhta hai), Word `.docx`, Excel `.xlsx`, aur **web page URL se** (docs, article: Tavily extract, saaf text, 10 min cache); 150 lines ek dafa. Parha hua sirf is baat-cheet mein rehta hai, memory.md mein nahi | Sirf parhna; 20 MB se bari nahi; purani `.doc/.xls` pe "docx mein save karein" |
 | 4 | `find_files` | Naam se dhoondna (10 s / 50 nateejay tak) | Sirf parhna |
 | 5 | `open_item` | File, folder ya app kholna | .exe/.bat/.ps1 jaisi chalne wali file pe poochta hai ("Kabhi mat poochho" ke ilawa) |
 | 6 | `open_chrome` | Aap ke apne Chrome mein link ya Google search (aap ke dekhne ke liye) | — |
-| 7 | `web_search` | Peeche peeche **Tavily** se (`TAVILY_API_KEY` `.env` mein, 1000/mahina free): chhota jawab + top 5 results; user ko sirf nateeja. `show=True` ("Chrome khula rakho"): JARVIS ki Chrome window mein Google search, khuli rehti hai, aage `browser` se. Tavily key khatam → Tavily keyless → Gemini Google Search (sirf paid key) → Chrome. Version ke sawal pe official release page parhta hai (search ka jawab purana tha: 3.14 bataya, python.org pe 3.15.3) | Switch: Settings > Features (web pages parhna bhi isi se) |
+| 7 | `web_search` | Peeche peeche **Tavily** se (`TAVILY_API_KEY` `.env` mein, 1000/mahina free): chhota jawab + top 5 results; user ko sirf nateeja. `show=True` ("Chrome khula rakho"): JARVIS ki Chrome window mein Google search, khuli rehti hai, aage `browser` se. Tavily key khatam → Tavily keyless → Gemini Google Search (sirf paid key) → Chrome. Filters: `recent` (day/week/month/year), `site` (ek domain), `thorough` (gehri search), `images` (tasveerein: kis page se, kya dikhati hai, link). Prompt ka tareeqa: search → asal source (`read_file` URL) → primary aur naya source maana jaata hai → code se pehle version aur docs ki tasdeeq | Switch: Settings > Features (web pages parhna bhi isi se) |
 | 8 | `youtube` | play (aap ke Chrome mein), search (top 5), download_video (1080p mp4) / download_audio (mp3) `JARVIS Home\Downloads` mein, peeche chalta hai aur khatam pe batata hai; pause / next (media keys) | Switch |
-| 9 | `browser` | JARVIS ka apna Chrome (Playwright): open, read, click, type, screenshot, scroll, back | Send/Buy/Delete/Post jaise button pe poochta hai |
+| 9 | `browser` | JARVIS ka apna Chrome (Playwright): open, read, click, type, screenshot, scroll, back, images (screen ki tasveerein un ke links ke saath, bari pehle) | Send/Buy/Delete/Post jaise button pe poochta hai |
 | 10 | `screenshot` | Screen dekh kar sawal ka jawab | Tasveer history mein nahi jaati |
 | 11 | `computer` | Mouse aur keyboard: look, click, double/right click, move, type, key, scroll, drag. Cheez lafzon mein batata hai ("neela Save button"), Gemini screenshot pe 0-1000 grid mein dhoondta hai (Gemini ka computer-use model free keys pe 429), click Windows `SendInput` se (DPI/monitors ka asar nahi). Kaam ke dauran screen ke kinare narangi chamakte hain + upar qadam (`overlay.py`: clicks aar-paar, screenshots mein nazar nahi aata) | **Default band.** Mouse hilaya to agla qadam nahi, poochhta hai. Send/Delete/Buy jaisa click Hifazat mode ke mutabiq |
 | 12 | `write_file` | Text file banana ya badalna (code, notes, html); folder khud banta hai | Purani file badalne pe poochta hai ("sirf khatarnak pe" mode mein) |
 | 13 | `memory` | add / remove: pakki baat ek line mein `JARVIS Home\memory.md` mein (aadat, pasand, log, jagah). Khud, bina poochhe; har message ke saath brain ko jaati hai | Password, API key, PIN/OTP/CVV, card number khud `[hidden]`; CNIC/phone nahi chhupte. Switch |
 | 14 | `reminder` | add (waqt + baat, once/hourly/daily/weekdays/weekly) / list / remove. Waqt aane pe JARVIS batata hai ya kaam karta hai ("har subah 9 baje mausam batana") | Switch |
-| 15 | `say` | Kaam ke beech ek line bolna ("shuru kar rahi hoon", "style.css ho gayi") | — |
+| 15 | `say` | Kaam ke beech ek line bolna: shuru mein plan, phir sirf bare qadam pe | 20 s se pehle doosri line nahi bolti (har click pe bolna TTS quota kha gaya tha) |
+| 16 | `download` | Web se file (tasveer, PDF, zip, installer) `JARVIS Home\Downloads` mein; naam file ki asli qism se; tasveer ho to Gemini ek jumle mein batata hai us mein kya hai, taake JARVIS ghalat tasveer ko sahi na kahe | Sirf woh link jo search result, parhe page ya user ke message mein aaya (yaad se ghara link mana); web page ya kharab tasveer mana; 300 MB had; purani file nahi mitti, (2) lagta hai |
+| 17 | `worker` | Antigravity CLI ya SDK ko lamba kaam dena. `start` mein task, context, done_when, folder, effort aur backend. `message` se hidayat, `cancel` se rokna aur `status` se haal maloom karna. | Settings > Antigravity mein switch default band hai. Terminal commands par Hifazat mode lagta hai. |
+
+**Phansne se bachao (agent loop):** bilkul wohi call wohi nateeja de, ya 3 koshishen lagataar nakaam hon, to nateeje ke saath note jaata hai: "tareeqa badlo ya user ko saaf batao".
 
 **Feature switches (Settings > Features):** memory, web search, reminders, YouTube on; computer use off. Band feature ka tool brain ko milta hi nahi (quota bhi nahi lagta). PDF/Word/Excel hamesha on.
 
 **Events:** reminder ka waqt, ya download khatam: chalta kaam nahi rukta; line mein lag kar baad mein brain ko "event" ke taur pe jaata hai, aur woh Urdu mein batata hai. Chat mein 🔔.
 
-**Waqt ka ehsaas:** pichhli baat se ghanta+ guzra ho to message ke saath "the user was away 5 hours" jaata hai; JARVIS zyada se zyada do lafz kehta hai ("kaafi der baad!"), welcome taqreer nahi.
+**Background worker (Phase 6, 2026-12-13)**
+- **SDK** (`jarvis/antigravity.py`) Gemini API keys par chalta hai. CLI sign-in ke baghair bhi use kar sakte hain. Chat aur job ke models ka haal alag dikhaya jaata hai.
+- **Kaam ki tabdeeli** — Ek waqt mein ek worker. Pehla raasta shuru se dastiyab na ho to doosra dekha jaata hai. Beech mein quota khatam ho to usi job aur folder mein doosra worker ek dafa zimmedari le sakta hai. Cancel ya inkaar par kaam aage nahi jaata.
+- **CLI** (`agy`) Google sign-in aur Antigravity app ka quota istemal karta hai. Neeche CLI ke raabte aur login ki tafseel hai.
+- Raabta **ACP** se (`agy acp`: JSON-RPC, stdin/stdout, koi window nahi). Ek agy process sab kaamon ke liye; 10 min khali rahe to band. Har kaam ka apna session; JARVIS dobara chale to `session/resume` se wahi baat-cheet aage.
+- **Brief** (kaam/context/kahan/kab poora) → agy; us ke qadam (plan, kaunsi file, kaunsi command) Live Logs mein aur plan ka har mukammal hissa chat mein "🛠"; aakhir mein report `STATUS: done | failed | needs_input` + SUMMARY/FILES/CHECKED/OPEN. Worker ke rules `jarvis/skills/worker-rules.md` (agy ke system prompt mein jurte hain); JARVIS ke liye tareeqa `jarvis/skills/antigravity-worker.md` (sirf jab switch on).
+- **Hifazat:** agy ka data alag folder `JARVIS Home\Worker` mein (`--gemini-dir`), wahan `toolPermission: request-review`: har command ki ijazat JARVIS se maangta hai aur JARVIS Hifazat mode ke mutabiq Haan/Nahi karta hai. User ki apni agy settings (`always-proceed`) aur global AGENTS.md worker pe nahi lagtin. Nahi kaha to agy ruk jaata hai → `needs_input`, JARVIS user se poochta hai.
+- **Login** — Settings > Antigravity mein "Continue with Google" CLI ka browser login kholta hai. Account badalne ya disconnect karne se Antigravity app bhi sign out hoti hai.
+- **Quota** — CLI ki had poori ho aur SDK bhi dastiyab na ho to JARVIS wajah aur maloom hone par quota dobara milne ka waqt batata hai.
+- **Wada pakar (2026-12-12):** live test mein flash-lite ne "abhi banata hoon" kaha aur koi tool nahi chalaya. Ab user ke message pe jawab sirf wada ho aur koi tool na chale to ek dafa yaad dilaya jaata hai; doosri dafa nahi (loop nahi).
+- Har kaam ki file `JARVIS Home\Jobs\wN.json` (aakhri 200); JARVIS band hone pe chalta kaam `interrupted`.
+
+**Waqt ka ehsaas:** pichhli baat se ghanta+ guzra ho to message ke saath "the user was away 5 hours" jaata hai; JARVIS chahe to chand lafzon mein zikr karta hai, taqreer nahi.
 
 Waqt/tareekh ke liye tool nahi — har message ke sath khud jaati hai.
 
@@ -156,7 +174,10 @@ jarvis/
 ├── jarvis/
 │   ├── core.py          # .env, settings, UI events, confirm + command mode
 │   ├── agent.py         # Gemini agent, local fallback, context, vision
-│   ├── tools.py         # 15 tools + read-only command check + memory ki hifazat (redact)
+│   ├── tools.py         # 17 tools + read-only command check + memory ki hifazat (redact)
+│   ├── antigravity.py   # SDK sessions, model aur API key ki dastiyabi, dimagh
+│   ├── worker.py        # CLI aur SDK jobs, ACP, quota aur transfer
+│   ├── skills/          # worker-rules.md (agy ke liye), antigravity-worker.md (JARVIS ke liye)
 │   ├── reminders.py     # reminders.json: add/due/remove, repeat, late
 │   ├── screen.py        # mouse/keyboard (SendInput), screenshot, overlay ka control
 │   ├── overlay.py       # narangi chamak + qadam card (alag process, tkinter)
@@ -169,6 +190,8 @@ Documents\JARVIS Home\     # JARVIS ka apna ghar (git se bahar; JARVIS_HOME se b
 ├── reminders.json
 ├── Chats\YYYY-MM-DD.md   # har baat-cheet, roz ki file
 ├── Downloads\           # YouTube waghaira
+├── Jobs\                # worker ke kaam (wN.json)
+├── Worker\              # agy ka JARVIS wala data/settings (request-review)
 └── Work\                # JARVIS ki banayi files
 
 jarvis/ (baqi)
@@ -178,12 +201,17 @@ jarvis/ (baqi)
 └── requirements.txt
 ```
 
-**Packages:** `google-genai` · `edge-tts` · `sounddevice` · `pywebview` · `pillow` · `playwright` · `ollama` · `pypdf` · `openpyxl` · `yt-dlp`. ffmpeg (winget) ho to mp3 aur 1080p; na ho to asli audio file aur 720p tak.
+**Packages** — `requirements.txt` mein `google-antigravity` samet tamam Python packages hain. ffmpeg ho to mp3 aur 1080p, warna asli audio file aur 720p tak.
 **Bahar:** Ollama (winget) + `qwen3.5:4b` (3.4 GB, C: SSD pe — E: HDD pe load ~40 s hota). Browser: aap ka installed Chrome (`channel="chrome"`, alag download nahi).
 
 ---
 
 ## 7. Aage — pending (aap ki list, 2026-12-11)
+
+**Tajweez shuda tarteeb** (tafseel aur har item ki wajah: `10-feature-comparison.md` section 4, 6, 7):
+Phase 5 bunyaad (background jobs, kaam ke beech hidayat, "kabhi nahi" list) → Phase 6 AI-to-AI (Talker + Worker, JSON protocol) → Phase 7 awaaz (echo cancel, Silero VAD, bani hui lines, floor) → Phase 8 computer use v2 → Phase 9 chhote features → Phase 10 MCP, Visual Hub, neeche wali list.
+
+Aap ki purani list:
 
 - **Awareness** (screen/mahaul ka khayal) — Settings mein on/off (off = tokens bachte hain).
 - **Face lock + hand gestures** — laptop ke camera pe (is PC pe camera nahi).
@@ -229,6 +257,7 @@ jarvis/ (baqi)
 - [x] Persona: har prompt mein sirf "Mr. Farman ne banaya"; baaki `persona.md` sirf poochhne par.
 - [x] Browser: Chrome hi (Stonic ke paas web automation ka browser hai hi nahi). Automation ke nishaan band; captcha aaye to user hal kare, JARVIS intezaar kar ke aage chale. Phir bhi masla ho to Camoufox.
 - [x] Lambe kaam (2026-12-11): SDK ka automatic tool loop hataya; beech mein 503/429 aane pe woh poora kaam shuru se dobara karta tha (files dobara, baatein dobara). Ab har step alag. Test: 3 files wali todo app 22 s. Khali jawab aaye to ek dafa dobara poochhta hai (wajah log mein). Aam baat-cheet mein `say` nahi (ek round trip). Kaam ke baad jawab: ho gaya, kya kiya, kahan, kaise chalana hai.
+- [x] Worker (2026-12-12): Antigravity CLI (`agy`), OpenCode nahi; Google login + effort low/medium/high. Raabta ACP se (headless `-p` mein beech ki hidayat aur ijazat nahi hoti). Login app ke saath shared.
 - [x] GitHub: isi repo (`mrhidden313/jarvis`) mein; v1 wahan se history samet hataya (2026-12-10).
 
 ---

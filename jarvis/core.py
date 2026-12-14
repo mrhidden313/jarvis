@@ -49,9 +49,13 @@ LOG = ROOT / "jarvis.log"  # the same lines as the Live logs panel, kept to find
 if LOG.exists() and LOG.stat().st_size > 2_000_000:
     LOG.replace(LOG.with_suffix(".old.log"))
 # mode: when to ask before acting. all = everything, risky = deleting/changing/buying only, none = never.
-# memory, search, reminders, youtube, computer: features the user can switch off (or on) in Settings.
+# memory, search, reminders, youtube, computer, worker: features the user can switch off (or on) in Settings.
+# worker_effort: how hard the background worker (Antigravity) thinks by default; low makes its allowance last longest.
+# brain: antigravity = every turn through the Antigravity SDK engine (the classic loop takes over when it can't answer), classic = JARVIS's own loop.
+# worker_backend: which worker takes a job: auto = the CLI on the Google sign-in first, then the SDK on the API keys; cli or sdk = that one first.
 settings = ({"voice": "male", "mode": "risky", "handsfree": False, "name": os.environ.get("USERNAME", ""),
-             "memory": True, "search": True, "reminders": True, "youtube": True, "computer": False}
+             "memory": True, "search": True, "reminders": True, "youtube": True, "computer": False, "worker": False, "worker_effort": "low",
+             "brain": "antigravity", "worker_backend": "auto"}
             | (json.loads(SETTINGS.read_text(encoding="utf-8")) if SETTINGS.exists() else {}))
 
 
