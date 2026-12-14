@@ -5,7 +5,7 @@ Gemini API keys from .env. Two uses:
 - background jobs on the API keys (worker.py, backend "sdk"), next to the CLI ones on the Google sign-in.
 The SDK runs its engine (localharness.exe) as a child process and talks to it over a local WebSocket. All of it lives on one asyncio loop
 on its own thread, so the rest of JARVIS stays plain threads and calls run() / spawn()."""
-import asyncio, contextlib, hashlib, importlib.metadata, os, re, string, threading, time
+import asyncio, contextlib, functools, hashlib, importlib.metadata, os, re, string, threading, time
 from pathlib import Path
 from . import core
 
@@ -18,8 +18,12 @@ except Exception as e:  # not installed or broken: the classic brain and the CLI
     Agent, VERSION, MISSING = None, "", str(e)
 
 HOME = core.DATA / "Antigravity"  # the engine's own files and the brain's conversations (resumable)
-WORK_MODELS = ["gemini-4-hydrogen", "gemini-3.6-flash"]  # background jobs: the model Antigravity is built around, then a fallback
+# background jobs: the model Antigravity is built around, then fallbacks (2026-12-14: both of the first two were "high demand" at once)
+WORK_MODELS = ["gemini-4-hydrogen", "gemini-3.6-flash", "gemini-2.5-flash"]
 EFFORT = {"low": "LOW", "medium": "MEDIUM", "high": "HIGH"}
+# seconds with no word from the model, and no approval open, before a turn moves on: on 2026-12-14 a busy model sent
+# nothing for 4 minutes and the job just hung
+STALL = 90
 API_ERROR = re.compile(r"\bError (\d{3})\b|\b(429)\b|RESOURCE.?EXHAUSTED|quota", re.I)
 BAD_KEY = re.compile(r"API key not valid|API_KEY_INVALID|PERMISSION_DENIED|NOT_FOUND|Error 40[134]\b", re.I)
 CONTINUE = ("[Application note: the model key ran out partway through this turn and the work moved to another key. Continue from where "
@@ -82,12 +86,14 @@ def rest(n, model, error):
     if BAD_KEY.search(text) and code != "429":
         seconds, why = 86400, "key ya model is account pe nahi chalta"
     elif code in ("500", "502", "503", "504"):
-        seconds, why = 60, f"busy ({code})"
+        seconds, why = 60, f"busy ({code}), doosra model"
+        for k in range(1, len(core.KEYS) + 1):  # "high demand" is the model's, not the key's: every key skips it for a minute
+            _resting[(k, model)] = max(_resting.get((k, model), 0), now + seconds)
     else:
         seconds = 3600 if now - _rested.get((n, model), 0) < 900 else 120
         why = "free had poori"
     _rested[(n, model)], _resting[(n, model)] = now, now + seconds
-    core.log("err", f"Antigravity · {model} · key {n}: {why}, agli key")
+    core.log("err", f"Antigravity · {model} · key {n}: {why}{'' if 'doosra' in why else ', agli key'}")
 
 
 def is_api_error(error):
@@ -143,14 +149,39 @@ def path_of(call):
     return call.canonical_path or next((str(args[k]) for k in ("TargetFile", "path", "file_path", "AbsolutePath") if args.get(k)), "")
 
 
+_busy, _busy_lock = 0, threading.Lock()  # approvals waiting for the user and JARVIS tools running: no turn is stalled meanwhile
+
+
+@contextlib.contextmanager
+def _working():
+    global _busy
+    with _busy_lock:
+        _busy += 1
+    try:
+        yield
+    finally:
+        with _busy_lock:
+            _busy -= 1
+
+
+def busy_while(fn):
+    """A JARVIS tool for the engine: while it runs (a captcha to solve, a Haan/Nahi, a slow page) the model is silent on purpose."""
+    @functools.wraps(fn)
+    def tool(*args, **kwargs):
+        with _working():
+            return fn(*args, **kwargs)
+    return tool
+
+
 def threaded(decide):
     """An approval handler for the SDK. The user may take minutes to answer, so the waiting happens on a thread, not on the loop."""
     async def handler(call, reason=""):
-        try:
-            return bool(await asyncio.to_thread(decide, call))
-        except Exception as e:  # an approval that broke is a refusal, never a silent yes
-            core.log("err", f"Antigravity approval: {e}")
-            return False
+        with _working():
+            try:
+                return bool(await asyncio.to_thread(decide, call))
+            except Exception as e:  # an approval that broke is a refusal, never a silent yes
+                core.log("err", f"Antigravity approval: {e}")
+                return False
     return handler
 
 
@@ -206,21 +237,38 @@ class Session:
             if not self.agent:
                 await self.open()
             n, model = self.slot
-            start, failure = time.time(), None
+            start, failure, last, stalled = time.time(), None, [time.time()], []
+
+            async def watch():
+                while True:
+                    await asyncio.sleep(1)
+                    if _busy:
+                        last[0] = time.time()
+                    elif time.time() - last[0] > STALL:
+                        stalled.append(True)
+                        return await self.cancel()
+
+            watcher = asyncio.ensure_future(watch())
             try:
-                self.response = response = await self.agent.chat(text)
+                self.response = response = await asyncio.wait_for(self.agent.chat(text), STALL)
                 async for chunk in response.chunks:
+                    last[0] = time.time()
                     on_chunk(chunk)
                 stop = response.stop_reason
                 if stop == types.StopReason.QUOTA_EXHAUSTED:
                     failure = "429 RESOURCE_EXHAUSTED (quota)"
             except types.AntigravityCancelledError:
-                raise
+                if not stalled:  # the user's cancel or a new instruction, not ours
+                    raise
+                failure = f"Error 503 (no reply for {STALL} s)"
+            except asyncio.TimeoutError:
+                failure = f"Error 503 (no reply for {STALL} s)"
             except Exception as e:
                 if not is_api_error(e):
                     raise
                 failure = e
             finally:
+                watcher.cancel()
                 self.response = None
                 self.conversation = (self.agent.conversation_id if self.agent else None) or self.conversation
             if failure is not None:
@@ -240,7 +288,7 @@ class Session:
 def _workspaces():
     """Where the brain's file tools may work: the user's home, JARVIS's own folder, and the other drives (C: beyond the home folder
     stays reachable through run_command, which asks)."""
-    places = [str(core.HOME), str(core.DATA)]
+    places = [str(core.HOME.resolve()), str(core.DATA.resolve())]  # long names: the engine compares against the long form
     places += [f"{d}:\\" for d in string.ascii_uppercase[3:] if os.path.exists(f"{d}:\\")]
     return list(dict.fromkeys(places))
 
@@ -290,7 +338,7 @@ class Brain:
             retry_config=types.RetryConfig(api_retry=types.ModelAPIRetryConfig(max_retries=1)))  # a used-up key moves on instead of waiting
 
     async def _prepare(self):
-        instructions, functions = self.system(), self.custom_tools()
+        instructions, functions = self.system(), [busy_while(f) for f in self.custom_tools()]
         fingerprint = hashlib.sha1("|".join([instructions, *sorted(f.__name__ for f in functions)]).encode()).hexdigest()
         s = self.session or Session("chat", core.MODELS, None)
         self.session = s
@@ -370,7 +418,7 @@ def work_config(job, key, model, conversation, rules, approve):
         model=model_target(key, model, EFFORT.get(job["effort"], "LOW")), api_key=key,
         system_instructions=types.TemplatedSystemInstructions(sections=[types.SystemInstructionSection(title="jarvis_worker_rules", content=rules)]),
         policies=[policy.allow("*"), policy.ask_user("run_command", handler=threaded(approve))],
-        capabilities=capabilities(), workspaces=[job["folder"]], save_dir=str(core.DATA / "Jobs" / "sdk" / job["id"]),
+        capabilities=capabilities(), workspaces=[str(Path(job["folder"]).resolve())], save_dir=str(core.DATA / "Jobs" / "sdk" / job["id"]),
         app_data_dir=str(HOME / "engine"), conversation_id=conversation or None,
         session_continuation_mode=types.SessionContinuationMode.CREATE_OR_RESUME if conversation else None,
         retry_config=types.RetryConfig(api_retry=types.ModelAPIRetryConfig(max_retries=1)))

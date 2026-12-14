@@ -662,6 +662,7 @@ def start(goal, context="", done_when="", folder="", effort="", backend=""):
         if not chosen:
             return f"Error: no worker can take the job now ({'; '.join(notes)}). Do the work yourself, or tell the user when one frees up."
         path.mkdir(parents=True, exist_ok=True)
+        path = path.resolve()  # the long name: the SDK engine refused writes under a short 8.3 one (SALARP~1), 2026-12-14
         number = max((int(k[1:]) for k in _jobs if k[1:].isdigit()), default=0) + 1
         job = {"id": f"w{number}", "goal": goal, "context": context.strip(), "done_when": done_when.strip(), "folder": str(path),
                "effort": effort, "backend": chosen, "status": "starting", "started": time.strftime("%Y-%m-%d %H:%M"), "session": "",

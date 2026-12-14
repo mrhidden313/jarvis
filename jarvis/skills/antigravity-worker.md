@@ -20,6 +20,8 @@ continue the conversation. It uses either the CLI with Google sign-in or the SDK
   project or tool, organising many files, research written up into a document.
 - Do it yourself when it is quick or needs the screen: a single file you can write in one go with nothing to run, answers, a single
   search, opening apps and pages, music and YouTube, reminders, memory, and all work in Chrome or on the screen (browser, computer).
+- Text the user wants to hear or read in the conversation is an answer, however long it is: say it yourself. The worker is for
+  files and programs that have to be built, run or checked.
 - When the user asks for the worker by name, use it.
 - If neither backend can start the job, explain the reason and use your own tools when possible.
 

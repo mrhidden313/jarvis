@@ -158,6 +158,10 @@ assert a.ask("Ek calculator bana do")[1] == "Main bana rahi hoon." and len(heard
 client, heard = scripted(types.Part.from_text(text="Wa alaikum salam!"))  # an ordinary answer is not touched
 a.clients = [client]
 assert a.ask("Salam")[1] == "Wa alaikum salam!" and len(heard) == 1
+story = "Ek din woh boli ke main roz subah jaldi uthti hoon aur kaam karti hoon. " * 5  # a long answer full of "-ti hoon" is the answer
+client, heard = scripted(types.Part.from_text(text=story))
+a.clients = [client]
+assert a.ask("Ek kahani sunao")[1].strip() == story.strip() and len(heard) == 1
 # stuck: the same call with the same result again, or three failures in a row, comes back with a note to change course
 done, fails = {}, [0]
 flaky = {"fetch": lambda **kw: "Error: 404 Not Found", "ok": lambda: "done", "script": lambda: "Traceback (most recent call last): x\n(exit code 1)"}
@@ -738,14 +742,14 @@ def received(method):
 
 # a job: the brief, the worker's rules, low effort and accept-edits go to agy; its report comes back as an event and is saved
 out = tools.worker(action="start", task="Write a notes file", context="for the test", done_when="notes.md exists", folder="notes-test")
-assert out.startswith(f"Started job w1 on the Antigravity CLI in {core.WORK / 'notes-test'} (effort low)"), out
+assert out.startswith(f"Started job w1 on the Antigravity CLI in {(core.WORK / 'notes-test').resolve()} (effort low)"), out
 assert until(lambda: events) and "ended: done" in events[0] and "made it: Done when: notes.md exists" in events[0]
 assert f"on disk: {acp_log}; not on disk now: C:/w/notes.md" in events[0]  # the application checks the files it names
 saved = json.loads((worker.JOBS / "w1.json").read_text(encoding="utf-8"))
 assert saved["status"] == "done" and saved["files"] == ["C:/w/notes.md", str(acp_log)] and "_text" not in saved and "STATUS: done" in saved["report"]
 assert "update_steps" not in str(saved["steps"]), saved["steps"]  # agy's plan bookkeeping is not a step
 new = received("session/new")[0]["params"]
-assert new["cwd"] == str(core.WORK / "notes-test") and "STATUS: done | failed | needs_input" in new["_meta"]["antigravity"]["systemPrompt"]["append"]
+assert new["cwd"] == str((core.WORK / "notes-test").resolve()) and "STATUS: done | failed | needs_input" in new["_meta"]["antigravity"]["systemPrompt"]["append"]
 assert received("session/set_config_option")[0]["params"]["value"] == "low" and received("session/set_mode")[0]["params"]["modeId"] == "accept-edits"
 brief = received("session/prompt")[0]["params"]["prompt"][0]["text"]
 assert brief.startswith("[JARVIS job w1]\nGoal: Write a notes file\nContext: for the test\nWork folder: ") and brief.endswith("Done when: notes.md exists")
@@ -794,6 +798,7 @@ events.clear()
 assert "continues with your message" in tools.worker(action="message", job="w1", task="Add a title")
 assert until(lambda: events) and worker._jobs["w1"]["status"] == "done" and "made it: Add a title" in worker._jobs["w1"]["report"]
 assert received("session/resume")[-1]["params"]["sessionId"] == worker._jobs["w1"]["session"]
+assert "~" not in worker._jobs["w1"]["folder"]  # the long folder name: the SDK engine refused writes under a short 8.3 one
 assert tools.worker(action="fly").startswith("Error: action must be") and "effort must be" in tools.worker(action="start", task="x", effort="max")
 assert "no job w99" in tools.worker(action="message", job="w99", task="hi") and "task is empty" in tools.worker(action="start", task="  ")
 
@@ -844,13 +849,19 @@ class OfflineAgent:
 
     async def chat(self, text):
         sdk_calls.append((self.config, text))
+        cancelled = asyncio.Event()
+        async def cancel():
+            cancelled.set()
         async def chunks():
+            if "STALL" in text and self.config.model.name == "test-worker":  # a busy model that never answers
+                await cancelled.wait()
+                raise sdk.types.AntigravityCancelledError()
             if "SDK limit" not in text:
                 reply = "Ji." if self.config.model.name == "test-chat" else "STATUS: done\nSUMMARY: SDK finished"
                 yield sdk.types.Text(step_index=1, text=reply)
         reason = sdk.types.StopReason
         return SimpleNamespace(chunks=chunks(), stop_reason=reason.QUOTA_EXHAUSTED if "SDK limit" in text else reason.UNSPECIFIED,
-                               usage_metadata=None)
+                               usage_metadata=None, cancel=cancel)
 
 def finish_job(goal, backend=""):
     events.clear()
@@ -917,6 +928,16 @@ if sdk.Agent:
             assert len(sdk_calls) == 8 and len(received("session/prompt")) == prompts + 4
             assert [c.api_key for c, _ in sdk_calls[-2:]] == ["first", "second"]
             assert sdk_calls[-1][0].conversation_id == job["session"] and sdk_calls[-1][1] == sdk.CONTINUE
+
+        # A model that goes silent (seen live 2026-12-14): the turn moves on to the next model and carries on there. "Busy" is the
+        # model's, so it rests on every key; a JARVIS tool or an approval that takes long is not silence.
+        with (patch.object(core, "KEYS", ["first", "second"]), patch.object(sdk, "_resting", {}), patch.object(sdk, "STALL", 1),
+              patch.object(sdk, "WORK_MODELS", ["test-worker", "test-worker-2"])):
+            job = finish_job("STALL midway", backend="sdk")
+            assert job["status"] == "done" and job["backend"] == "sdk" and not job.get("handed_over")
+            assert [(c.model.name, c.api_key) for c, _ in sdk_calls[-2:]] == [("test-worker", "first"), ("test-worker-2", "first")]
+            assert sdk_calls[-1][1] == sdk.CONTINUE and sdk._resting[(2, "test-worker")] > time.time() + 30
+        assert sdk.busy_while(lambda: sdk._busy)() == 1 and sdk._busy == 0 and sdk.busy_while(tools.list_folder).__wrapped__ is tools.list_folder
 
         # The chat brain uses its own model and falls back on the same turn if the SDK runs out.
         with patch.dict(core.settings, brain="antigravity"), patch.object(core, "MODELS", ["test-chat"]):

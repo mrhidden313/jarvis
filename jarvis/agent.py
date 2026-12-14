@@ -135,6 +135,11 @@ NUDGE = ("[Application note: you announced the work but called no tool, so nothi
          "do it now with your tools; otherwise give your answer.]")
 
 
+def _promised(text):
+    """A short reply that only announces work. A long one is the answer itself: a story or an explanation is full of "-ti hoon"."""
+    return len(text.split()) <= 40 and bool(PROMISE.search(text))
+
+
 def _run(call, by_name, done, fails):
     """Run one tool call. Notes go back with the result when the model is stuck: the same call with the same result again,
     or several failures in a row (seen 2026-12-11: eight made-up links tried one after another, then a false "done")."""
@@ -185,10 +190,9 @@ class Agent:
             lines = [f"{'JARVIS' if c.role == 'model' else 'User'}: {''.join(p.text or '' for p in c.parts or [])}" for c in self.history[-8:]]
             message = EARLIER.format("\n".join(line for line in lines if line.split(': ', 1)[1].strip())) + text
         reply, used = self.engine.ask(message, stopped)
-        if reply is not None and not used and kind == "user" and PROMISE.search(reply):
+        if reply is not None and not used and kind == "user" and _promised(reply):
             core.log("err", "Sirf wada kiya, koi tool nahi chalaya: ek dafa yaad dilaya")
-            reply, more = self.engine.ask(NUDGE, stopped)
-            used += more
+            reply, used = self.engine.ask(NUDGE, stopped)
         if reply is None:
             return self._stop(self.history + [turn], lang)
         self.history = (self.history + [turn, types.Content(role="model", parts=[types.Part.from_text(text=reply)])])[-24:]
@@ -233,7 +237,7 @@ class Agent:
                     continue
                 if reply and reply.parts:
                     contents.append(reply)
-                if not calls and kind == "user" and not done and not nudged and PROMISE.search(r.text or ""):
+                if not calls and kind == "user" and not done and not nudged and _promised(r.text or ""):
                     # seen 2026-12-12: "abhi banata hoon" and the turn ended, so the worker never got the job. One reminder, no loop.
                     nudged = True
                     core.log("err", "Sirf wada kiya, koi tool nahi chalaya: ek dafa yaad dilaya")
