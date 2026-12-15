@@ -17,6 +17,7 @@
   </aside>
 
   <main>
+    <button id="mute" class="ghost" hidden></button>
     <button id="show-chat" class="icon" title="Chat dikhao" aria-label="Chat dikhao">💬</button>
     <div class="stage">
       <img id="avatar" src="avatar.png" alt="JARVIS robot">
@@ -63,6 +64,7 @@
         <button role="tab" data-tab="worker" aria-selected="false">🤖 Antigravity</button>
         <button role="tab" data-tab="memory" aria-selected="false">🧠 Memory</button>
         <button role="tab" data-tab="reminders" aria-selected="false">⏰ Reminders</button>
+        <button role="tab" data-tab="aware" aria-selected="false">👁️ Awareness</button>
         <button role="tab" data-tab="safety" aria-selected="false">🛡️ Hifazat</button>
       </nav>
       <form id="settings-form" class="panes" autocomplete="off">
@@ -76,8 +78,76 @@
           </fieldset>
           <fieldset>
             <legend>Voice mode</legend>
-            <label><input type="checkbox" name="handsfree"> Hands-free: hamesha sunta rahe, "Jarvis" keh kar bolein</label>
-            <small>Band ho to Space ya 🎤 daba kar rakhein, bolein, phir chhod dein. Kaam ke dauran "Jarvis ruko" ya "bas" se rokein.</small>
+            <label><input type="checkbox" name="handsfree"> Hands-free: hamesha sunta rahe, seedha bolein ("Jarvis" kehna zaroori nahi)</label>
+            <small>Kaam ke dauran kahi baat usi kaam mein shamil hoti hai; sirf door ki awaaz (aap ki aam awaaz se bohat halki) chhodi jati hai.
+              Band ho to Space ya 🎤 daba kar rakhein, bolein, phir chhod dein. Kaam ke dauran "ruko" ya "bas" se rokein.</small>
+          </fieldset>
+          <fieldset>
+            <legend>Global shortcut</legend>
+            <label><input type="checkbox" id="hotkey-on"> Kisi bhi app mein key daba kar bolein, JARVIS chhupa ho tab bhi</label>
+            <div>Key: <kbd id="hotkey-key">…</kbd></div>
+            <small id="hotkey-status" aria-live="polite">…</small>
+            <div><button type="button" id="hotkey-change" class="ghost">Key badlein</button>
+              <button type="button" id="hotkey-test" class="ghost">Test karein</button>
+              <button type="button" id="hotkey-reset" class="ghost">Reset (F9)</button>
+              <button type="button" id="hotkey-clear" class="ghost">Hatayein</button></div>
+            <small>Key daba kar rakhein, bolein, phir chhor dein. Windows sirf yehi key JARVIS ko batata hai, aap ki baqi typing nahi.
+              Hands-free on ho to is ki zaroorat nahi; Mute ho to key daba kar ek baat keh sakte hain.</small>
+          </fieldset>
+          <fieldset>
+            <legend>Mini bar</legend>
+            <label><input type="checkbox" name="bar"> Window minimize ho to desktop par choti si bar: JARVIS ka haal, mic ya Mute, Stop aur wapas kholne ka button</label>
+            <label><input type="checkbox" name="bar_top"> Hamesha doosri windows ke upar rahe</label>
+            <label class="field"><span>Jab kisi app mein call chale</span>
+              <select name="bar_call" aria-label="Call ke waqt mini bar">
+                <option value="hide">Bar chhup jaye (default)</option>
+                <option value="pause">Bar chhup jaye aur hands-free ka mic bhi band ho</option>
+                <option value="show">Kuch na badle</option>
+              </select></label>
+            <small id="bar-status">…</small>
+            <div><button type="button" id="bar-reset" class="ghost">Jagah reset</button></div>
+            <small>Bar ko pakar kar kahin bhi rakhein, jagah yaad rehti hai. Call ka pata Windows se chalta hai (kaun si app mic istemal kar rahi hai);
+              awaaz record karne wali app bhi call gini jati hai.</small>
+          </fieldset>
+          <fieldset>
+            <legend>Browser</legend>
+            <label class="field"><span>Aap ka browser</span><select name="browser" aria-label="Aap ka browser"></select></label>
+            <label class="field"><span>Profile</span><select name="browser_profile" aria-label="Browser ki profile"></select></label>
+            <small>Websites, YouTube aur aap ke login wali sites JARVIS isi browser aur profile mein kholta hai, nayi tab mein.</small>
+          </fieldset>
+          <fieldset>
+            <legend>Echo cancellation</legend>
+            <label><input type="checkbox" name="echo"> Speaker par JARVIS apni awaaz ko hukm na samjhe (WebRTC, Chrome wala tareeqa)</label>
+            <small id="echo-status">…</small>
+            <small>Mic aur speaker wohi jo Windows mein default hain; headset lagane ya nikalne par JARVIS khud badal leta hai.
+              Edge (aakhri backup) awaaz ke dauran sirf "ruko" maana jata hai.</small>
+            <div><button type="button" id="echo-test" class="ghost">🔊 Test karein</button>
+              <small>3 second halki "shhh" bajegi; test ke dauran chup rahein. Kuch bhi internet par nahi jata.</small></div>
+            <small id="echo-result" aria-live="polite"></small>
+          </fieldset>
+          <fieldset>
+            <legend>Speech detection (Silero)</legend>
+            <label><input type="checkbox" name="vad"> Sirf insaan ki baat pe sune: pankha, typing ya khansi pe mic na khule</label>
+            <label class="field"><span>Hassasiyat</span>
+              <select name="vad_level" aria-label="Speech detection ki hassasiyat">
+                <option value="high">Zyada: bohat halki awaaz bhi (kuch shor bhi guzar sakta hai)</option>
+                <option value="medium">Darmiyana (default)</option>
+                <option value="low">Kam: sirf saaf awaaz</option>
+              </select></label>
+            <small id="vad-status">…</small>
+            <small>PC par chalta hai, internet par kuch nahi jata. Band ho to purana tareeqa: sirf awaaz ki oonchai.</small>
+          </fieldset>
+          <fieldset>
+            <legend>Baat poori hone ki pehchan (Smart Turn)</legend>
+            <label><input type="checkbox" name="turn"> Sochne ke liye rukein to JARVIS intezar kare, baat beech mein na kaate</label>
+            <label class="field"><span>Kitna intezar</span>
+              <select name="turn_wait" aria-label="Baat poori hone ka intezar">
+                <option value="fast">Tez: 0.6 second, adhoori baat par 2</option>
+                <option value="normal">Darmiyana (default): 0.9 second, adhoori baat par 3</option>
+                <option value="patient">Sabar wala: 1.4 second, adhoori baat par 4.5</option>
+              </select></label>
+            <small id="turn-status">…</small>
+            <small>Sirf hands-free mein. PC par chalta hai, internet par kuch nahi jata. Band ho to har 0.9 second ki khamoshi par baat poori samjhi jati hai.</small>
           </fieldset>
           <div class="card home">
             <div><b>JARVIS Home</b><small>JARVIS ka apna folder: memory, settings, reminders, chats, downloads aur us ki banayi files.</small><code id="folder"></code></div>
@@ -96,7 +166,8 @@
               <details><summary>Tafseel</summary><ul>
                 <li>Aap khud bhi kisi baat ko yaad rakhne ya bhoolne ka keh sakte hain.</li>
                 <li>Sirf lambe arse ki baatein (aadat, pasand, log, projects); aaj ke chhote kaam nahi.</li>
-                <li>Password, API key aur card number khud chhup jaate hain, kabhi save nahi hote.</li>
+                <li>Password, API key aur card number aam memory mein nahi jate, sirf [SECRET] ke beech, isi PC par.</li>
+                <li>Baat-cheet ke baad JARVIS khud review karta hai: nayi baat, badla hua faisla, dohrai hui line. Band karna ya wapas lena: Memory tab.</li>
                 <li>Har nayi baat chat mein "🧠 Yaad kar liya" ke saath dikhti hai. Memory tab mein aap khud bhi likh/mita sakte hain.</li></ul></details>
             </article>
             <article class="feature">
@@ -161,8 +232,8 @@
             <legend>Dimagh: JARVIS ki har baat</legend>
             <label class="field"><span>Kis pe chale</span>
               <select name="brain" aria-label="JARVIS ka dimagh">
-                <option value="antigravity">Antigravity SDK: Antigravity ke tools aur engine, API keys pe</option>
-                <option value="classic">Classic: JARVIS ka apna purana loop</option>
+                <option value="classic">Classic: JARVIS ka apna loop, flash-lite, tez (baat-cheet ke liye behtar)</option>
+                <option value="antigravity">Antigravity SDK: Antigravity ke tools aur engine, API keys pe (dheema)</option>
               </select></label>
             <small id="brain-state"></small>
           </fieldset>
@@ -227,16 +298,105 @@
 
         <div class="pane" data-pane="memory" role="tabpanel" hidden>
           <h3>Pakki memory</h3>
-          <p class="lead">JARVIS har baat-cheet mein yeh sab yaad rakhta hai. Woh khud bhi likhta hai; aap yahan likh, badal ya mita sakte hain. Har baat ek line mein, "- " se shuru.</p>
+          <p class="lead">JARVIS har baat-cheet mein yeh sab yaad rakhta hai. Woh khud bhi likhta hai; aap yahan likh, badal ya mita sakte hain. Har baat ek line mein, "- " se shuru. Passwords [SECRET] aur [/SECRET] ke beech rehte hain, sirf is PC par.</p>
           <textarea id="memory-text" spellcheck="false" aria-label="Memory"></textarea>
           <div class="row"><span id="memory-status" aria-live="polite"></span>
             <button type="button" id="memory-reload" class="ghost">↻ Dobara load</button><button type="button" id="memory-save">Save</button></div>
+
+          <div id="doubts" hidden>
+            <h3>Takraao: kaun si baat sahi hai?</h3>
+            <p class="lead">Yeh do baatein ek doosre ke khilaf hain aur aap ne nahi bataya ke sahi kaun si hai. JARVIS khud faisla nahi karta.</p>
+            <ul id="doubt-list"></ul>
+          </div>
+
+          <h3>Topic notes</h3>
+          <p class="lead">Har project ya mozu ka alag note: kya faisla hua, kab, kyun aur kis ne kaha. JARVIS ko har waqt sirf naam yaad rehte hain; zaroorat par note kholta hai. 📌 lagayein to JARVIS us note ko khud nahi badalta.</p>
+          <ul id="note-list"></ul>
+
+          <fieldset>
+            <legend>Khud ba khud dekh bhaal</legend>
+            <label class="field"><span>Nayi baat-cheet ka review</span>
+              <select name="memory_review" aria-label="Memory review kab ho">
+                <option value="idle">Har baat-cheet ke baad, 10 minute khamoshi par (default)</option>
+                <option value="daily">Din mein ek dafa</option>
+                <option value="off">Band: sirf neeche wale button se</option>
+              </select></label>
+            <label class="field"><span>Kaun parhe</span>
+              <select name="memory_model" aria-label="Memory review kaun kare">
+                <option value="cloud">Gemini (default): behtar samajh, nayi baat-cheet Google ko jati hai</option>
+                <option value="local">Is PC ka model (Ollama): kuch bahar nahi jata, aahista aur kamzor</option>
+              </select></label>
+            <label class="field"><span>Din mein zyada se zyada</span>
+              <select name="memory_limit" aria-label="Din mein kitne review">
+                <option value="2">2 review</option><option value="4">4 review (default)</option><option value="10">10 review</option>
+              </select></label>
+            <small>Sirf pichhle review ke baad ki baat-cheet parhi jati hai, poori history nahi. Features tab mein "Yaad rakhna" band ho to review bhi band rehta hai.</small>
+            <div><button type="button" id="review-now" class="ghost">🧠 Abhi review karein</button> <small id="review-status" aria-live="polite"></small></div>
+          </fieldset>
+
+          <fieldset>
+            <legend>Backups</legend>
+            <small>Har badi tabdeeli se pehle memory aur notes ki copy banti hai: aakhri 20. Passwords copy mein nahi jate, woh apni jagah rehte hain. Bhulwayi hui baat purane backups mein tab tak rehti hai jab tak aap unhein na mitayein.</small>
+            <label class="field"><span>Kis waqt jaisi karni hai</span><select id="backup-list" aria-label="Backup"></select></label>
+            <div><button type="button" id="memory-undo" class="ghost">↶ Aakhri tabdeeli wapas</button>
+              <button type="button" id="backup-restore" class="ghost">Chuna hua backup lagayein</button>
+              <button type="button" id="backup-clear" class="ghost">Sab backups mitayein</button></div>
+            <small id="backup-status" aria-live="polite"></small>
+          </fieldset>
         </div>
 
         <div class="pane" data-pane="reminders" role="tabpanel" hidden>
           <h3>Reminders</h3>
           <p class="lead">Naya reminder JARVIS se bol kar ya likh kar lagayein. Lage hue reminders neeche hain; ✕ se mita sakte hain.</p>
           <ul id="reminder-list"></ul>
+        </div>
+
+        <div class="pane" data-pane="aware" role="tabpanel" hidden>
+          <h3>Awareness: munasib waqt par khud bolna</h3>
+          <p class="lead">JARVIS waqt, aap ke aane jane aur chalte kaam dekh kar kabhi kabhi khud ek baat kehta hai, aur saath wajah batata hai. Woh sirf bolta hai: files, messages, memory aur mouse ko is feature se haath nahi laga sakta.</p>
+          <fieldset>
+            <legend>Awareness</legend>
+            <label><input type="checkbox" name="aware"> On: wapas aane par bataye ke peeche kya hua, kaun sa kaam chal raha hai, kya baqi hai</label>
+            <small id="aware-status" aria-live="polite">…</small>
+            <div><button type="button" id="aware-hour" class="ghost">1 ghanta chup</button>
+              <button type="button" id="aware-day" class="ghost">24 ghante chup</button>
+              <button type="button" id="aware-resume" class="ghost">Phir se shuru</button></div>
+            <small>Yeh hissa PC par hi chalta hai. JARVIS ko sirf yeh pata hota hai: waqt, samne wali app ka naam, mouse ya keyboard kitni der se ruka hai, aur koi app mic istemal kar rahi hai ya nahi. Jo jumla woh bolta hai us ki awaaz baqi baaton ki tarah Google se banti hai.</small>
+          </fieldset>
+          <fieldset>
+            <legend>Kab aur kitna</legend>
+            <label class="field"><span>Khamoshi ke ghante, is waqt se</span><input type="time" name="aware_from" aria-label="Khamoshi shuru"></label>
+            <label class="field"><span>is waqt tak</span><input type="time" name="aware_to" aria-label="Khamoshi khatam"></label>
+            <label class="field"><span>Do baaton ke beech kam se kam</span>
+              <select name="aware_often" aria-label="Do baaton ke beech waqfa">
+                <option value="30">30 minute</option><option value="60">1 ghanta (default)</option><option value="180">3 ghante</option>
+              </select></label>
+            <label class="field"><span>Din mein zyada se zyada</span>
+              <select name="aware_limit" aria-label="Din mein kitni dafa">
+                <option value="2">2 baatein</option><option value="4">4 baatein (default)</option><option value="8">8 baatein</option>
+              </select></label>
+            <label><input type="checkbox" name="aware_brief"> Roz ka khulasa: din ki pehli mulaqat par aaj ki yaad dihaniyan, chalte kaam aur baqi qadam</label>
+            <small>Call, presentation, game, full screen video aur screen lock mein JARVIS hamesha khud se chup rehta hai. Dono waqt ek jaise kar dein to khamoshi ke ghante band.</small>
+          </fieldset>
+          <fieldset>
+            <legend>Apps</legend>
+            <label class="field"><span>In apps mein khud se kabhi na bole (naam, comma ke saath)</span><input name="aware_skip" aria-label="Mana ki hui apps"></label>
+            <label class="field"><span>Abhi khuli apps mein se chunein</span><select id="aware-apps" aria-label="Khuli apps"></select></label>
+            <div><button type="button" id="aware-add-skip" class="ghost">＋ Is mein chup rahe</button>
+              <button type="button" id="aware-add-look" class="ghost">＋ Is ki window dekhe</button></div>
+          </fieldset>
+          <fieldset>
+            <legend>Window ka text dekhna: alag ijazat</legend>
+            <label><input type="checkbox" name="aware_window"> Neeche likhi apps ki samne wali window ka text parh sakta hai</label>
+            <label class="field"><span>Sirf yeh apps (khali = koi nahi)</span><input name="aware_apps" aria-label="Jin apps ki window dekh sakta hai"></label>
+            <label><input type="checkbox" name="aware_cloud"> Yeh text Google Gemini ko bhej sakta hai</label>
+            <label><input type="checkbox" name="aware_keep"> Khud se kahi baat Chats mein save kare</label>
+            <small>App ek minute samne rahe to JARVIS us ka text ek dafa parhta hai: koi error, qareeb ki tareekh ya aap ke baqi kaam se jurri cheez ho to bolta hai, warna chup. Screen ki tasveer ya camera kabhi nahi. Password fields nahi parhta.
+              Gemini wali ijazat band ho to PC par hi sirf yeh dekha jata hai ke window aap ke kisi baqi kaam (Topic notes ka agla qadam) ke baare mein hai ya nahi. Browser chunein to har khuli site ka text is mein aata hai.</small>
+          </fieldset>
+          <h4>Pichhli dafa kyun bola</h4>
+          <ul id="aware-list"></ul>
+          <div class="row"><button type="button" id="aware-reset" class="ghost">Reset: ginti aur "bata chuka" wali fehrist</button></div>
         </div>
 
         <div class="pane" data-pane="safety" role="tabpanel" hidden>

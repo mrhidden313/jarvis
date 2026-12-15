@@ -1,9 +1,9 @@
 """JARVIS's tools. Gemini (and the local model) read each docstring and the type hints as the tool's description."""
-import fnmatch, functools, io, json, mimetypes, os, re, shutil, subprocess, threading, time, urllib.error, urllib.request, zipfile
+import difflib, fnmatch, functools, glob, io, json, mimetypes, os, re, shutil, subprocess, threading, time, urllib.error, urllib.parse, urllib.request, zipfile
 from pathlib import Path
 from urllib.parse import quote_plus, unquote, urlparse
 from xml.etree import ElementTree
-from . import core, reminders, screen
+from . import aware, core, notes, reminders, screen, sound, uia
 from . import worker as background
 
 vision = None  # set by Agent: vision(data, question, mime="image/jpeg") -> answer
@@ -69,12 +69,23 @@ def note_urls(text):
 
 def tool(fn):
     """Show every call and its result in the live log; errors go back to Gemini as text so it can react."""
+    words = [name for name, kind in fn.__annotations__.items() if kind is str]
+
     @functools.wraps(fn)
     def run(*args, **kwargs):
-        core.log("tool", f"{fn.__name__}({', '.join(f'{k}={repr(v)[:100]}' for k, v in kwargs.items())})")  # a whole file's content would flood the log
+        for name in words:  # the model sometimes sends a bare number for text: target=107 (15 Dec)
+            if isinstance(kwargs.get(name), (int, float)) and not isinstance(kwargs[name], bool):
+                kwargs[name] = str(int(kwargs[name]) if kwargs[name] == int(kwargs[name]) else kwargs[name])
+        shown = {**kwargs, "text": "•••"} if _secret_call(fn.__name__, kwargs) else kwargs  # a password typed for the user is never written down
+        if fn.__name__ == "memory" and kwargs.get("action") == "secret":
+            shown = {**kwargs, "note": str(kwargs.get("note", "")).partition(":")[0] + ": •••"}
+        core.log("tool", f"{fn.__name__}({', '.join(f'{k}={repr(v)[:100]}' for k, v in shown.items())})")  # a whole file's content would flood the log
         start = time.time()
         try:
-            out = fn(*args, **kwargs)
+            # a saved secret goes nowhere but into the field it is for (computer and browser see to that themselves), unless the user says so
+            own = fn.__name__ in ("memory", "say") or fn.__name__ in ("computer", "browser") and kwargs.get("action") == "type"
+            sent = [] if own else core.secrets_in(" ".join(map(str, [*args, *kwargs.values()])))
+            out = fn(*args, **kwargs) if not sent or core.confirm(f"Aap ka saved secret '{sent[0]}' yahan ja raha hai: {fn.__name__}. Jaane dun?", voice=True) else NO
         except Exception as e:
             out = f"Error: {e}"
         note_urls(out)
@@ -169,7 +180,8 @@ def _webpage(url, bucket):
 
 @tool
 def read_file(file: str, start_line: int = 1) -> str:
-    """Read a file: text (notes, code, logs, csv, README) or a document: PDF (scanned ones too), Word .docx or Excel .xlsx.
+    """Read a file: text (notes, code, logs, csv, README) or a document: PDF (scanned ones too), Word .docx or Excel .xlsx; of a picture
+    it tells what is on it.
     Also a web page by its URL (documentation, an article, a release page), read in the background as clean text.
     Returns up to 150 lines from start_line; call again with a later start_line to read more."""
     start = max(start_line, 1)
@@ -178,10 +190,14 @@ def read_file(file: str, start_line: int = 1) -> str:
             return "Error: web search is switched off in Settings, so web pages can't be read."
         lines = _webpage(file.strip(), int(time.time() // 600)).splitlines()
         part = lines[start - 1:start + 149]
+        if start == 1:
+            core.transcript("source", file.strip())
         return clip("\n".join(part)) + f"\n[lines {start}-{start + len(part) - 1} of {len(lines)}]"
     path = resolve(file)
     if path.stat().st_size > 20_000_000:
         return "Error: the file is over 20 MB, too big to read."
+    if (mime := mimetypes.guess_type(path.name)[0] or "").startswith("image/") and path.suffix.lower() != ".svg":
+        return f"Picture {path}: " + vision(path.read_bytes(), "What is on this picture: the subject, the main colours, and any text or logo?", mime)
     text = _document(str(path), path.stat().st_mtime)
     lines = (path.read_text(encoding="utf-8", errors="replace") if text is None else text).splitlines()
     part = lines[start - 1:start + 149]
@@ -200,6 +216,28 @@ def write_file(file: str, content: str) -> str:
 
 
 @tool
+def edit_file(file: str, old: str, new: str) -> str:
+    """Change part of an existing text file: the exact text old, copied from read_file and found only once in the file, becomes new.
+    For a small change to a long file this is faster and safer than rewriting it with write_file."""
+    path = resolve(file)
+    if not path.is_file():
+        return f"Error: {path} does not exist; create it with write_file."
+    with open(path, encoding="utf-8", newline="") as f:  # newline="": the file keeps its own line endings
+        text = f.read()
+    if "\r\n" in text:
+        old, new = (s.replace("\r\n", "\n").replace("\n", "\r\n") for s in (old, new))
+    found = text.count(old) if old else 0
+    if found != 1:
+        return (f"Error: the text to replace is {'not in' if not found else f'{found} times in'} {path}. Copy a longer piece, exactly "
+                "as read_file shows it, so it matches one place.")
+    if not core.allowed(f"Edit {path} ({len(old.splitlines())} lines -> {len(new.splitlines())})", risky=True):
+        return NO
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(text.replace(old, new))
+    return f"Edited {path}: {len(old.splitlines())} lines replaced with {len(new.splitlines())}."
+
+
+@tool
 def find_files(name: str, folder: str = "~") -> str:
     """Find files or folders by name inside folder (default: the user's home folder). name is part of a name, or a wildcard pattern with * and ?."""
     pattern = name if any(c in name for c in "*?[") else f"*{name}*"
@@ -215,6 +253,8 @@ def find_files(name: str, folder: str = "~") -> str:
 @tool
 def open_item(target: str) -> str:
     """Open a file, folder or application, as a double-click would. Give a path, or an application name that Windows can start."""
+    if name := _browser_named(target):
+        return _show(name=name)
     path = resolve(target)
     item = str(path) if path.exists() else target
     if Path(item).suffix.lower() in RUNS_CODE and not core.allowed(f"Open {item}"):
@@ -223,21 +263,298 @@ def open_item(target: str) -> str:
     return f"Opened {item}"
 
 
+# The user's own browser (Settings > Aam > Browser): Chromium browsers by their install folder, each with its own profiles
+BROWSERS = {"Chrome": (r"Google\Chrome", "chrome.exe"), "Chrome Beta": (r"Google\Chrome Beta", "chrome.exe"),
+            "Chrome Dev": (r"Google\Chrome Dev", "chrome.exe"), "Chrome Canary": (r"Google\Chrome SxS", "chrome.exe"),
+            "Edge": (r"Microsoft\Edge", "msedge.exe"), "Brave": (r"BraveSoftware\Brave-Browser", "brave.exe")}
+
+
+BROWSER_TITLE = re.compile(r" - (Google Chrome|Microsoft\W*Edge|Brave)\b")  # a browser window with tabs; a site's app window or the profile chooser has no such title
+
+
+def _profiles(name):
+    """What a browser itself notes about its profiles; {} when it was never opened yet, or has a layout this doesn't know."""
+    try:
+        return json.loads(Path(os.environ["LOCALAPPDATA"], BROWSERS[name][0], "User Data", "Local State").read_text(encoding="utf-8"))["profile"]
+    except (OSError, ValueError, KeyError):
+        return {}
+
+
+def browsers():
+    """The browsers on this PC: name -> (program, {profile folder: what the profile is called, with its Google account's name})."""
+    found = {}
+    for name, (folder, program) in BROWSERS.items():
+        exe = next((p for base in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA") if os.environ.get(base)
+                    for p in [Path(os.environ[base], folder, "Application", program)] if p.exists()), None)
+        if exe:
+            found[name] = (str(exe), {d: " · ".join(dict.fromkeys(filter(None, (p.get("name"), p.get("gaia_name")))))
+                                      for d, p in _profiles(name).get("info_cache", {}).items()})
+    return found
+
+
+PLAIN = r"\b(normal|regular|simple|stable|ordinary|standard|original|aam|saada|asli|google)\b"  # "normal Chrome", "Google Chrome": the edition without a second name
+
+
+CHROME = r"(?:chrome|کروم|क्रोम)"
+# a browser as a sentence names it, the user's (in any of their scripts) or JARVIS's own; plain "Chrome" may be any edition of it
+NAMED = {"Chrome": rf"(?:{PLAIN}|\b(?:گوگل|نارمل|عام|गूगल|नॉर्मल|आम)\b)\W+{CHROME}\b(?!\W+(?:beta|dev|canary|بیٹا|बीटा))", "Chrome Beta": rf"\b{CHROME}\W+(?:beta\b|بیٹا|बीटा)",
+         **{b: rf"\b{b}\b" for b in BROWSERS if b not in ("Chrome", "Chrome Beta")}}
+# what the user said this turn; the browser profile it asked for, when there is none of that name; whether a window full of tabs was kept open
+_request = {"words": "", "profile": "", "kept": False}
+
+
+def hear(text):
+    """A new message of the user: its links are real ones, and the browser and profile it names hold for this turn."""
+    note_urls(text)
+    _request.update(words=text, profile="", kept=False)
+
+
+# the user's own words for all of it: "Chrome band karo", "yeh window band karo"; not "Chrome mein do gaane hain, ek band karo"
+ALL_OF_IT = re.compile(r"\b(?:windows?|browser|chrome(?: beta)?|edge|brave|sab|saar[aei]|sare|tamam|all|ونڈوز?|براؤزر|کروم(?: بیٹا)?|سب|سار[اےی]|تمام|विंडो|ब्राउज़र|क्रोम|सब|सारे|सारी)"
+                       r"(?!\w|\W+(?:beta|بیٹا|mein|main|me|pe|par|ka|ki|ke|se|in|of|میں|پر|کا|کی|کے|سے|में|पर|का|की|के|से)(?:\s|$))", re.I)
+
+
+def _keeps_tabs(windows):
+    """What to answer instead of closing browser windows that hold several tabs, '' when they may go. Two songs played, the user wanted one off,
+    and the X of the window took both and a third tab (16 Dec). The user's own words for all of it are enough; else the call is sent back once, and
+    when it comes again the user is asked."""
+    count = sum(len(uia.tabs(w.hwnd)) or 2 * bool(BROWSER_TITLE.search(w.title)) for w in windows)  # in full screen the tabs are hidden: there may be more
+    if count < 2 or ALL_OF_IT.search(_request["words"]):
+        return ""
+    if _request["kept"]:
+        return "" if core.confirm(f"Is se {count} tabs ek saath band ho jayenge. Sab band kar dun?", voice=True) else NO
+    _request["kept"] = True
+    return (f"Error: nothing was closed. That closes {count} tabs at once, and the user did not say so. Close the one they mean with computer close and words of "
+            "its title; youtube pause with words of its title only stops its sound. If they do want all of it closed, make the same call again: they are asked then.")
+
+
+def _browser_named(text):
+    """The browser these words name, looked up among those installed now, or None. Plain "Chrome" is the user's own edition of it, chosen in
+    Settings; "normal Chrome" or "Google Chrome" is the one that is not Beta, Dev or Canary (the user's rule, 16 Dec)."""
+    words, own = text.lower(), core.settings.get("browser") or "Chrome"
+    name = " ".join(re.sub(rf"\b(microsoft|browser|the|my)\b|\.exe$|{PLAIN}", " ", words).split())
+    if name == "chrome" and own.startswith("Chrome") and not re.search(PLAIN, words):
+        return own
+    return next((b for b in browsers() if b.lower() == name), None)
+
+
+def _not_here(browser):
+    """The answer to a browser that isn't on this PC: what is."""
+    return (f"Error: nothing was opened. '{browser}' is not on this PC. Its browsers: {', '.join(browsers()) or 'none that I know'} (in Settings: "
+            f"{core.settings.get('browser') or 'Chrome'}). Ask the user which one, unless one of these is plainly what they said.")
+
+
+def _where(browser, profile):
+    """(browser, profile folder, '') for the words the user named them with, or (None, '', what to answer). Nothing named: None and '', which
+    _show takes as the ones in Settings. An edition of Chrome in the user's own words holds, though the call leaves it out: open_chrome for
+    "Google Chrome mein kholo" came without it three times of three (16 Dec)."""
+    if browser.strip().lower() in ("", "chrome"):
+        said = [b for b, words in NAMED.items() if b.startswith("Chrome") and re.search(words, _request["words"], re.I)]
+        browser = ("normal Chrome" if said[0] == "Chrome" else said[0]) if len(said) == 1 else browser
+    name = _browser_named(browser) if browser.strip() else None
+    if browser.strip() and not name:
+        return None, "", _not_here(browser)
+    words = [w for w in re.findall(r"\w+", profile.lower()) if w not in ("profile", "account", "default", "the", "my", "wali", "wala")]
+    missing = _request["profile"]
+    if missing and difflib.SequenceMatcher(None, missing, " ".join(words)).ratio() < 0.6:  # it then opened another profile by itself (16 Dec)
+        return None, "", (f"Error: nothing was opened. The user asked for the profile '{missing}', which is not there, and this is another one. End your turn "
+                          "with one short question: which profile do they mean?")
+    if not words:
+        return name, "", ""
+    first, here = name or core.settings.get("browser") or "Chrome", {b: profiles for b, (_, profiles) in browsers().items()}
+    fit = {b: [d for d, label in profiles.items() if set(words) <= set(re.findall(r"\w+", f"{label} {d}".lower()))] for b, profiles in here.items()}
+    for b, found in fit.items():  # the one called exactly so wins: "Office" over "Office 2"
+        exact = [d for d in found if " ".join(words) in here[b][d].lower().split(" · ")]
+        fit[b] = exact if len(exact) == 1 else found
+    if not fit.get(first) and browser.strip().lower() in ("", "chrome"):  # no edition was named: the only one that has it is meant
+        first = next((b for b in fit if len(fit[b]) == 1 and sum(map(len, fit.values())) == 1), first)
+    if len(found := fit.get(first, [])) == 1:
+        return first, found[0], ""
+    _request["profile"] = " ".join(words)
+    called = lambda b, folders: ", ".join(f"{here[b][d]} ({d})" for d in folders)
+    other = "; ".join(f"{b} has {called(b, fit[b])}" for b in fit if b != first and fit[b])
+    return None, "", (f"Error: nothing was opened. " + (f"Several profiles of {first} fit '{profile}': {called(first, found)}. " if found else
+                      f"{first} has no profile '{profile}'. Its profiles: {called(first, here.get(first, ())) or 'none'}. ") + (other and f"But {other}. ")
+                      + "Names are often misheard: if exactly one sounds like what the user said, use it; otherwise end your turn by asking which one they mean.")
+
+
+_own_chrome = set()  # process ids of the separate Chrome that the browser tool drives: never taken for the user's
+
+
+def _browser_windows(name, profiles, profile=""):
+    """The user's open windows of that browser, front to back; with a profile chosen in Settings, not those that show another one's name.
+    profile: the one the user named: only the windows that show its name, and no other profile has that name."""
+    found = [w for w in uia.windows() if w.app == Path(BROWSERS[name][0]).name and uia.pid(w.hwnd) not in _own_chrome]
+    mine = profile or _own_profile(name)
+    if mine and (profile or len(found) > 1):
+        called = lambda profile: {part.lower() for part in profiles.get(profile, "").split(" · ") if part}
+        others = set().union(*(called(p) for p in profiles if p != mine))
+        fits = (lambda shown: shown in called(mine) - others) if profile else lambda shown: shown not in others - called(mine)
+        found = [w for w in found if fits(uia.account(w.hwnd).lower())]
+    return found
+
+
+def _own_profile(name):
+    """The profile folder chosen in Settings, '' for another browser than the one chosen there."""
+    return core.settings.get("browser_profile") or "" if name == (core.settings.get("browser") or "Chrome") else ""
+
+
+def _place(address):
+    """('site.com', 'page?x=1') of a link, without the www or a prefix for phones or a language (m., en.): the same site to the user."""
+    host, _, page = re.sub(r"^\w+://", "", address.strip()).partition("/")
+    return re.sub(r"^(www|m|[a-z]{2})\.(?=[^.]+\.)", "", host.lower()), page.rstrip("/")
+
+
+def _has_words(title, words):
+    """Every one of these words starts a word of the title."""
+    wanted = re.findall(r"\w+", words.lower())
+    return bool(wanted) and all(re.search(r"(?<!\w)" + re.escape(w), title.lower()) for w in wanted)
+
+
+def _open_tab(windows, url, tab):
+    """The window that shows this link's site after its open tab was brought up, or None. Titles only point to a tab; its address decides.
+    A browser tells nothing of its page while another window covers it, and the user's mic button puts JARVIS's window there: such a
+    window is brought in front before it is judged, else the tab it shows is taken for missing and opened twice (15 Dec)."""
+    site = _place(url)[0]
+    for w in windows:
+        if _place(uia.address(w.hwnd, 1))[0] == site:
+            return w
+    label = [p for p in site.split(".")[:-1] if p not in ("web", "m", "app", "co", "com", "org")][-1:]
+    named = lambda title: _has_words(title, tab) or bool(label) and _has_words(title, label[0])
+    for w in windows:
+        if not (here := uia.address(w.hwnd)) and uia.activate(w.hwnd):
+            here = uia.address(w.hwnd, 4)
+        tabs = uia.tabs(w.hwnd)
+        if _place(here)[0] == site or not here and named(_showing(w) or uia.title(w.hwnd)):
+            return w
+        for t in tabs:
+            if not t.selected and named(t.title) and uia.choose(t):
+                if _place(uia.address(w.hwnd, 4, t.title))[0] == site:  # a tab that slept loads first
+                    return w
+                for before in tabs:
+                    if before.selected:
+                        uia.choose(before)  # another site whose title has the word: back to what the user had there
+    return None
+
+
+def _tab_line(title, shows, plays):
+    """A browser tab as the lists name it."""
+    return title[:60] + (" (showing)" if shows else "") + (" (plays sound)" if plays else "")
+
+
+def _showing(w):
+    return next((t.title for t in uia.tabs(w.hwnd) if t.selected), "")
+
+
+def _load(w, url):
+    """Load a link in the tab that a browser window shows, as a person does: Ctrl+L, the link, Enter. False when the address bar didn't
+    take the link, so nothing was loaded; else waits for the page, whose title the caller reports."""
+    old = uia.address(w.hwnd)
+    if not uia.activate(w.hwnd) or not uia.in_front(w.hwnd):
+        return False
+    for _ in range(4):  # a page that has just come up can swallow the key
+        screen.press("ctrl+l")
+        time.sleep(0.25)
+        there = uia.address_bar(w.hwnd, put=url)
+        if there != url and there.startswith(url):  # the browser completed it to a longer link from the history
+            screen.press("delete")
+            time.sleep(0.15)
+            there = uia.address_bar(w.hwnd)
+        if there == url:
+            break
+    else:
+        screen.press("esc")
+        return False
+    if not uia.in_front(w.hwnd):
+        return False  # Enter would land in another window
+    screen.press("enter")
+    end = time.time() + OPENING
+    while time.time() < end and uia.address(w.hwnd) in (old, ""):
+        time.sleep(0.3)
+    return True
+
+
+def _show(url="", tab="", name=None, new=False, profile=""):
+    """Show a page in the user's browser the way they would (their rule, 15 Dec): look first at what is open. The tab that has the site is
+    used, else a new tab in the window that is open; a new window only when the browser has none. url "": the browser itself.
+    tab: words of the title the site's tab would have. new: in a new tab, though the site is open. profile: the folder of the one the
+    user named. Returns what happened, read back from the browser."""
+    name = name or core.settings.get("browser") or "Chrome"
+    exe, profiles = browsers().get(name, (None, {}))
+    if not exe:
+        os.startfile(url or "https://www.google.com")  # none of the known browsers: Windows' default one
+        return f"Opened in the default browser: {url}"
+    every = _browser_windows(name, profiles, profile)
+    windows = [w for w in every if uia.tabs(w.hwnd) or BROWSER_TITLE.search(w.title)]  # in full screen the tabs are hidden
+    listed = lambda: "; ".join(_tab_line(t.title, t.selected, t.plays) for w in _browser_windows(name, profiles, profile) for t in uia.tabs(w.hwnd)[:20])
+    shown = f"{name} (profile {profiles[profile]})" if profile else name  # as the result tells it, so the user hears where it really is
+    if not url and windows:
+        uia.activate(windows[0].hwnd)
+        return f"{shown} was already open; its window is in front now. Its tabs: {listed()}"
+    if url and not new and (w := _open_tab(every, url, tab)):
+        uia.activate(w.hwnd)
+        (site, page), now = _place(url), _place(uia.address(w.hwnd))
+        if not page or page == now[1]:
+            return f"{site} was already open in {shown}: its tab is in front now, nothing new was opened."
+        if _load(w, url):
+            return f'{site} was already open in {shown}: opened {url} in that same tab, which shows "{_showing(w)}" now.'
+    elif url and windows and re.match(r"\w+://new", uia.address(windows[0].hwnd)) and _load(windows[0], url):  # chrome://newtab
+        return f'Opened {url} in the empty tab of the {shown} window that was already open; it shows "{_showing(windows[0])}" now.'
+    if windows:
+        uia.activate(windows[0].hwnd)  # the browser puts a link in the window used last: make it this one
+        if url and not new and not any(uia.tabs(w.hwnd) for w in windows):
+            return (f"Error: nothing was opened. {shown} is open, but its tabs can't be read now (in full screen they are hidden), so {_place(url)[0]} may be "
+                    "open already. Press key esc or f11 to leave full screen and call this again; new_tab = True opens it in a new tab anyway.")
+    # every window of the browser counts here: a new one shows its profile's name only a moment later, or not at all
+    count = lambda: sum(len(uia.tabs(w.hwnd)) for w in _browser_windows(name, {}))
+    before, known, folder = count(), {w.hwnd for w in _browser_windows(name, {})}, profile or _own_profile(name)
+    if not url and not folder:
+        folder = _profiles(name).get("last_used")  # started without a page or a profile, a browser with several asks which one (seen 15 Dec)
+    subprocess.Popen([exe, *([f"--profile-directory={folder}"] if folder else []), *([url] if url else [])])  # a list: no shell, no quoting to break
+    end = time.time() + OPENING
+    while time.time() < end and count() <= before:
+        time.sleep(0.3)
+    if count() <= before:
+        return f"Asked {shown} to open {url or 'a window'}, but no new tab has shown up yet: look before you report it."
+    fresh = {w.hwnd for w in _browser_windows(name, {})} - known
+    where = "a new tab of the window that was already open" if not fresh else "a new window" if known else "a new window, since it was not open"
+    return f"Opened in {shown}, in {where}: {url or 'start page'}" + (f"\nTabs open now: {listed()}" if known else "")
+
+
+OPENING = 10  # seconds a browser gets to show a page, a new tab or its first window
+
+
 @tool
-def open_chrome(url_or_search: str) -> str:
-    """Show a website or a Google search to the user in their own Chrome. Give a URL, a domain or search words. To read or operate a page yourself, use browser."""
-    url = web_address(url_or_search).replace('"', "%22")  # a raw quote would break out of the argument
-    os.startfile("chrome", arguments=f'"{url}"')
-    return f"Opened Chrome: {url}"
+def open_chrome(url_or_search: str = "", tab: str = "", new_tab: bool = False, browser: str = "", profile: str = "") -> str:
+    """Show a website or a Google search in the user's own browser and profile (chosen in Settings), where they are signed in. It looks first
+    at what is open: the tab that already has the site is used, else a new tab in the open window; the browser is started only if closed.
+    Give a URL, a domain or search words; empty for the browser itself ("open my browser"). tab: the site's name as its tab title would
+    show it, so an open tab can be found. new_tab: True only when the user asks for a new tab. browser: whenever the request names a
+    browser, "Google Chrome" too, its name as they said it ("Google Chrome", "normal Chrome", "Chrome", "Edge"), in every step of that request:
+    left out, the one in Settings opens, which may be another. It is found among those on the PC, and Settings stay. profile: only when the
+    user names a browser profile: its name in Latin letters. The result says which browser and profile it really opened: tell the user that one.
+    To operate the page use computer; to read a public page yourself use the browser tool."""
+    name, folder, wrong = _where(browser, profile)
+    if wrong:
+        return wrong
+    if tab and not url_or_search.strip() and not name and (w := _switch_tab(tab)):
+        uia.activate(w.hwnd)
+        return f"Its tab is in front now: {w}"
+    return _show(web_address(url_or_search) if url_or_search.strip() else "", tab, name, new=new_tab, profile=folder)
 
 
 @tool
 def screenshot(question: str = "What is on the screen?") -> str:
-    """Look at the user's screen (all monitors) and answer a question about what is shown on it."""
-    return vision(screen.grab(), question)
+    """Look at the user's screen (all monitors) and answer a question about what is shown on it. To check what an app's window says, computer
+    look with the window's name is faster and exact."""
+    return vision(_shot(), question)
 
 
 COMMAND_WAIT = 120  # seconds
+# a command that presses keys or the mouse by itself: they go to whatever has the keyboard, and nobody reads back where (it did, 15 Dec)
+KEYS_COMMAND = re.compile(r"sendkeys|sendwait|sendinput|keybd_event|mouse_event|setcursorpos|pyautogui|pywinauto", re.I)
+# a command that starts or ends the user's browser: a second window, or every open tab gone at once (it tried both, 15 Dec)
+BROWSER_COMMAND = re.compile(r"(?=.*\b(start-process|saps|start|stop-process|spps|taskkill|kill)\b)(?=.*\b(chrome|msedge|brave)\b)", re.I | re.S)
 
 
 @tool
@@ -246,6 +563,12 @@ def run_command(command: str) -> str:
     moving or deleting files, installing software, running code); the user may be asked to approve it first.
     It waits for the command to finish (at most 2 minutes), so launch anything long-running (an application, a script with a window,
     a server) with Start-Process: it then runs independently and you can continue."""
+    if BROWSER_COMMAND.search(command):
+        return ("Error: not run. The user's browser is not started or ended by a command. open_chrome shows a page or the browser; computer "
+                "close closes one tab, one window or, with the browser's name as target, all of it.")
+    if KEYS_COMMAND.search(command):
+        return ("Error: not run. Keys, text and clicks go through computer, which sees to it that they land in the right window and reads back "
+                "what they did; a command presses them blindly.")
     if not core.allowed(command, risky=not read_only(command)):
         return NO
     script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $ProgressPreference = 'SilentlyContinue'\n" + command
@@ -276,9 +599,11 @@ def _browser():
     if _page is None or _page.is_closed():
         from playwright.sync_api import sync_playwright
         _playwright = _playwright or sync_playwright().start()
+        before = {w.hwnd for w in uia.windows()}
         context = _playwright.chromium.launch_persistent_context(str(core.ROOT / ".chrome-jarvis"), channel="chrome", headless=False,
                                                                  no_viewport=True, args=["--start-maximized", "--disable-blink-features=AutomationControlled"],
                                                                  ignore_default_args=["--enable-automation"])  # no "robot" marks, so fewer captchas
+        _own_chrome.update(uia.pid(w.hwnd) for w in uia.windows() if w.hwnd not in before and w.app == "Chrome")
         _page = context.pages[0] if context.pages else context.new_page()
         _page.set_default_timeout(10_000)
     return _page
@@ -328,7 +653,11 @@ def browser(action: str, target: str = "", text: str = "", enter: bool = False) 
         el = page.locator(f"[data-jarvis='{target.strip('[] ')}']") if target.strip("[] ").isdigit() else page.get_by_text(target).first
         label = el.evaluate("e => (e.innerText || e.value || e.getAttribute('aria-label') || e.placeholder || '').trim().slice(0, 80)") or target
         if action == "type":
-            if not core.allowed(f"Browser: type '{text}' into '{label}' on {page.url}", risky=False):
+            text, secret = _secret(text)
+            if secret and not _fits(secret, el.get_attribute("type") == "password", page.url):
+                if not core.confirm(f"Aap ka saved secret '{secret}' yahan likhun?\n{label} · {page.url}", voice=True):
+                    return NO
+            elif not core.allowed(f"Browser: type '{'•••' if secret else text}' into '{label}' on {page.url}", risky=False):
                 return NO
             el.fill(text)
             if enter:
@@ -408,6 +737,8 @@ def web_search(query: str, show: bool = False, recent: str = "", site: str = "",
                 lines.append(f"\n[{n}] {x.get('title')}{date} - {x.get('url')}\n{(x.get('content') or '').strip()}")
             if not lines:
                 return f"Nothing found on the web for '{words}'. Try other words or filters."
+            if pages := [x["url"] for x in (r.get("results") or [])[:3] if x.get("url")]:
+                core.transcript("source", f"{query}: {' '.join(pages)}")  # so a memory note can name where a finding came from
             return clip("\n".join(lines).strip(), 10000 if thorough else 6000) + VERIFY
         except OSError as e:  # Tavily down or offline: Gemini's own Google Search (paid keys only), then the Chrome window
             core.log("err", f"Web search: {e}")
@@ -503,57 +834,113 @@ def download(url: str, name: str = "") -> str:
     return f"Saved {path} ({w}x{h} {fmt}, {size // 1024} KB). It shows: {shows.strip()}"
 
 
-# Memory: passwords, keys and card numbers never reach memory.md, even if the model tries to save them
-SECRET = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----|\b(?:AIza[\w-]{30,}|AQ\.[\w-]{20,}|sk-[\w-]{16,}|"
-                    r"gsk_\w{16,}|gh[pousr]_\w{20,}|github_pat_\w{20,}|xox[abprs]-[\w-]{10,}|AKIA[0-9A-Z]{16})", re.S)
-PASSWORD = re.compile(r"\b(password|passcode|passwd|pwd)\b(\W*(?:is|hai|=|:)?\W*)(\S+)", re.I)
-PIN = re.compile(r"\b(pin|otp|cvv)\b(\D{0,12}?)(\d{3,8})\b", re.I)
-CARD = re.compile(r"\b\d(?:[ -]?\d){12,18}\b")
-
-
-def _luhn(digits):
-    total = sum(int(d) if i % 2 == 0 else (int(d) * 2 - 9 if int(d) > 4 else int(d) * 2) for i, d in enumerate(reversed(digits)))
-    return total % 10 == 0
-
-
-def redact(text):
-    text = SECRET.sub("[hidden key]", text)
-    text = PASSWORD.sub(lambda m: m[1] + m[2] + "[hidden]", text)
-    text = PIN.sub(lambda m: m[1] + m[2] + "[hidden]", text)
-    # card numbers pass the Luhn check; a CNIC (12345-1234567-1) or a phone number is left as it is
-    return CARD.sub(lambda m: "[hidden card]" if _luhn(re.sub(r"\D", "", m[0])) and not re.fullmatch(r"\d{5}-\d{7}-\d", m[0]) else m[0], text)
-
-
 MEMORY_HEAD = "<!-- JARVIS ki pakki memory. JARVIS khud bhi likhta hai, aap bhi yahan ya Settings > Memory mein likh/mita sakte hain. -->\n"
 
 
 @tool
 def memory(action: str, note: str = "") -> str:
-    """Your long-term memory of the user, in memory.md; what is in it comes with every message, and the user can edit it in Settings.
-    add: save one lasting fact, habit or preference as one concise line. remove: delete the lines that contain note.
+    """Your long-term memory of the user: memory.md, which comes with every message, and the topic notes; the user can edit both.
+    add: save one lasting fact, habit or preference as one concise line. remove: forget: delete the lines that contain note, in the topic
+    notes too, or a whole topic note by its title. recall: note = the title of a topic note: gives its text; or the date and time of one of
+    its sources (2026-12-16 00:05): gives what was said around then.
     Save only what will still matter in later conversations, without asking: not one-off details, not what is already there.
-    Passwords, keys and card numbers are hidden automatically."""
+    secret: a password, PIN, key, card number or login that the user wants remembered: note = what it is for, a colon, the value. It goes into
+    a bracket of its own that stays on this PC, and you know it by its name from then on. The email and password of one account are kept
+    together only when the user agrees; the application asks them. reveal: note = its name; gives the value, only when the user asks to know it."""
     note, path = " ".join(note.split()), core.MEMORY
     lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else MEMORY_HEAD.splitlines()
     if action == "add":
         if not note:
             return "Error: note is empty."
-        clean = redact(note).lstrip("-• ")
-        if any(line[2:].strip().lower() == clean.lower() for line in lines if line.startswith("- ")):
+        note = note.lstrip("-• ")
+        if core.redact(note, said=True) != note:  # kept with a gap in it, it was reported as saved, and the user relied on that (15 Dec)
+            return ("Error: not saved yet: there is a password, PIN, key or card number in it. Those go into the secret bracket: make the call again "
+                    "with action secret and note = what it is for, a colon, the value.")
+        if any(line[2:].strip().lower() == note.lower() for line in lines if line.startswith("- ")):
             return "Already in memory."
-        core.save(path, "\n".join(lines + [f"- {clean}"]) + "\n")
-        core.emit("message", role="note", text=f"🧠 Yaad kar liya: {clean}")
+        if core.EMAIL.search(note) and _with_email(note, core.EMAIL.search(note)[0]) and not core.confirm(TOGETHER.format(note), voice=True):
+            return NOT_TOGETHER
+        body = "\n".join(lines)
+        cut = box.start() if (box := core.SECRET_BOX.search(body)) else len(body)  # a fact goes before the secret bracket, never into it
+        core.save(path, body[:cut].rstrip("\n") + f"\n- {note}\n" + (f"\n{body[cut:]}\n" if box else ""))
+        core.emit("message", role="note", text=f"🧠 Yaad kar liya: {note}")
         core.emit("memory")
-        return "Saved to memory." + (" A secret in it was hidden." if clean != note.lstrip("-• ") else "")
+        return "Saved to memory."
     if action == "remove":
         keep = [line for line in lines if not (note and line.startswith("- ") and note.lower() in line.lower())]
-        if len(keep) == len(lines):
+        if in_facts := len(lines) - len(keep):
+            notes.backup("bhoolne se pehle")
+        in_notes = notes.remove(note, backed=in_facts)
+        if not in_facts and not in_notes:
             return f"Error: no line in memory contains '{note}'."
+        for line in lines:
+            if line not in keep:
+                notes.forget(line)
         core.save(path, "\n".join(keep) + "\n")
         core.emit("message", role="note", text=f"🧠 Memory se hata diya: {note}")
         core.emit("memory")
-        return f"Removed {len(lines) - len(keep)} line(s) from memory."
-    return "Error: action must be add or remove."
+        return f"Removed {in_facts + in_notes} line(s) from memory."
+    if action == "recall":
+        return notes.recall(note)
+    if action == "secret":
+        name, _, value = map(str.strip, note.lstrip("-• ").partition(":"))
+        if not name or not value or core.secrets_in(name):
+            return "Error: note must be what the secret is for, a colon, and then the value."
+        if _with_email(name, value) and not core.confirm(TOGETHER.format(name), voice=True):
+            return NOT_TOGETHER
+        core.save_secret(name, value)
+        core.emit("message", role="note", text=f"🔒 Secret mein save: {name}")
+        core.emit("memory")
+        return f"Saved in the secret bracket as '{name}', on this PC only. To type it: text = {{{{{name}}}}}."
+    if action == "reveal":
+        if not (name := _secret_named(note)):
+            return f"Error: no secret is saved for '{note}'. Saved: {', '.join(core.secrets()) or 'none'}."
+        return f"{name}: {core.secrets()[name]}"
+    return "Error: action must be add, remove, recall, secret or reveal."
+
+
+TOGETHER = "Email aur password ek sath save karun?\n{}"
+NOT_TOGETHER = "NOT saved: the user did not agree to keep the email and the password of one account together. Say that this one was not saved."
+GENERIC = frozenset("password pass passcode pin code otp key login account email mail gmail id username user number card app site website the my for is of mera meri "
+                    "mere aur and wala wali hai".split())
+_service = lambda name: {w for w in re.findall(r"\w+", name.lower()) if len(w) > 2} - GENERIC  # what a secret is for: "WhatsApp password" -> whatsapp
+
+
+def _with_email(name, value):
+    """Whether saving this would put the email and the password of one account together, the one in the bracket and the other in the facts too."""
+    kin = {n: v for n, v in core.secrets().items() if _service(n) & _service(name) and n.lower() != name.lower()} | {name: value}
+    facts = core.SECRET_BOX.sub("", core.MEMORY.read_text(encoding="utf-8")) if core.MEMORY.exists() else ""
+    kin |= {line: mail[0] for line in facts.splitlines() if (mail := core.EMAIL.search(line)) and _service(line.replace(mail[0], "")) & _service(name)}
+    return any(core.EMAIL.search(f"{n} {v}") for n, v in kin.items()) and any(not core.EMAIL.fullmatch(v) for v in kin.values())
+
+
+def _secret_named(words):
+    """The one saved secret that is called so, or whose name has all these words; None when there is none, or more than one."""
+    wanted = {w for w in re.findall(r"\w+", words.lower())}
+    names = list(core.secrets())
+    found = [n for n in names if n.lower() == words.strip().lower()] or [n for n in names if wanted and wanted <= set(re.findall(r"\w+", n.lower()))]
+    return found[0] if len(found) == 1 else None
+
+
+def _secret(text):
+    """(the text to type, the name of the saved secret in it or ''). {{name}} becomes the value here, on this PC: the model needn't know it."""
+    if m := re.fullmatch(r"\{+\s*([^{}]+?)\s*\}+", text.strip()):
+        if name := _secret_named(m[1]):
+            return core.secrets()[name], name
+        if text.strip().startswith("{{"):
+            raise LookupError(f"nothing was typed: no secret is saved as '{m[1]}'. Saved: {', '.join(core.secrets()) or 'none'}. Ask the user")
+    return text, next(iter(core.secrets_in(text)), "")
+
+
+def _fits(name, password_field, link, title=""):
+    """Whether a saved secret belongs here: in a password field (an email address in any) of the site or app it is named after. The site
+    is judged by its own domain, for a page can call itself anything."""
+    if link:
+        parts = (urllib.parse.urlsplit(link).hostname or "").split(".")
+        where = set(parts[-3:-2] if len(parts) > 1 and parts[-2] in ("com", "co", "org", "net", "gov", "edu", "ac") else parts[-2:-1])  # bank.com.pk, web.bank.com: bank
+    else:
+        where = set(re.findall(r"\w+", title.lower()))
+    return (password_field or bool(core.EMAIL.fullmatch(core.secrets().get(name, "")))) and bool(_service(name) & where)
 
 
 @tool
@@ -590,19 +977,46 @@ def _yt_line(e):
     return f"{e.get('title')} · {e.get('channel') or e.get('uploader') or '?'} · {length if seconds else 'live'} · https://www.youtube.com/watch?v={e['id']}"
 
 
-def _yt_download(url, audio):
-    """Runs in the background; the brain hears how it went through core.event, and tells the user."""
+_jobs = {}  # download number -> its title, progress, state and stop switch; the downloads run inside JARVIS, not as programs
+
+
+def downloading():
+    """The newest running download in a few words, for the mini bar; '' when there is none."""
+    job = next((j for j in reversed(list(_jobs.values())) if j["state"] == "downloading"), None)
+    return job and f"Download{f' {job['done'] * 100 // job['total']}%' if job['total'] else ''}: {job['title']}" or ""
+
+
+def _job_line(n, job):
+    if job["state"] != "downloading":
+        return f"#{n} '{job['title']}': {job['state']}"
+    size = f"{job['done'] * 100 // job['total']}% of {job['total'] / 1e6:,.0f} MB" if job["total"] else f"{job['done'] / 1e6:,.0f} MB so far"
+    return f"#{n} '{job['title']}': downloading file {len(job['files'])} (video and audio come as separate files), {size}"
+
+
+def _yt_download(url, audio, n):
+    """Runs in the background; the brain hears how it went through core.event, and tells the user. youtube cancel stops it."""
     from yt_dlp import YoutubeDL
-    has_ffmpeg, said = bool(shutil.which("ffmpeg")), set()
+    from yt_dlp.utils import DownloadCancelled
+    has_ffmpeg, said, job = bool(shutil.which("ffmpeg")), set(), _jobs[n]
 
     def progress(d):
-        if d.get("status") == "downloading" and d.get("total_bytes"):
-            step = int(d["downloaded_bytes"] * 4 / d["total_bytes"]) * 25
-            if step and step < 100 and step not in said:
-                said.add(step)
-                core.log("tool", f"youtube download {step}%")
+        if d.get("filename"):  # first: a cancel needs to know which unfinished files to delete
+            job["files"].add(d["filename"])
+        if job["stop"].is_set():
+            raise DownloadCancelled("cancelled by the user")
+        job["title"] = (d.get("info_dict") or {}).get("title") or job["title"]
+        if d.get("status") == "downloading":
+            job["done"], job["total"] = d.get("downloaded_bytes") or 0, d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+            step = job["done"] * 10 // job["total"] * 10 if job["total"] else 0
+            if 0 < step < 100 and (len(job["files"]), step) not in said:
+                said.add((len(job["files"]), step))
+                core.log("tool", f"download #{n} · file {len(job['files'])} · {step}%")
+
+    def joining(d):
+        if d.get("status") == "started":
+            job["state"] = "joining the video and audio into one file"
     options = {"quiet": True, "no_warnings": True, "noplaylist": True, "windowsfilenames": True, "progress_hooks": [progress],
-               "outtmpl": str(core.DOWNLOADS / "%(title).120B.%(ext)s")}
+               "postprocessor_hooks": [joining], "outtmpl": str(core.DOWNLOADS / "%(title).120B.%(ext)s")}
     if audio:  # mp3 needs ffmpeg; without it the original audio file (m4a/webm) is kept
         options |= {"format": "bestaudio/best"} | ({"postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}]}
                                                    if has_ffmpeg else {})
@@ -617,21 +1031,59 @@ def _yt_download(url, audio):
             path = path.with_suffix(".mp3")
         elif not audio and has_ffmpeg:
             path = path.with_suffix(".mp4")
-        core.event(f"Download finished: '{info.get('title')}' is saved as {path}")
+        job["state"] = f"finished: {path}"
+        core.event(f"Download #{n} finished: '{info.get('title')}' is saved as {path}")
     except Exception as e:
-        core.event(f"Download failed ({url}): {e}")
+        if not job["stop"].is_set():
+            job["state"] = f"failed: {e}"
+            core.event(f"Download #{n} failed ({url}): {e}")
+            return
+        for f in job["files"]:  # yt-dlp leaves its unfinished pieces behind: a cancelled download takes no disk space
+            for piece in [Path(f), Path(f + ".part"), Path(f + ".ytdl"), *Path(f).parent.glob(glob.escape(Path(f).name) + ".part-Frag*")]:
+                piece.unlink(missing_ok=True)
+        job["state"] = "cancelled, its unfinished files deleted"
+        core.log("tool", f"download #{n} cancelled")
 
 
 @tool
-def youtube(action: str, query: str = "") -> str:
-    """YouTube music, videos and podcasts. play: find the best match for query (words or a link) and play it in the user's Chrome;
+def youtube(action: str, query: str = "", browser: str = "", profile: str = "") -> str:
+    """YouTube music, videos and podcasts. play: find the best match for query (words or a link) and play it in a new tab of the user's
+    browser, so what is open stays as it is (to only open YouTube use open_chrome); the result says whether it really plays;
     search: the top 5 results; download_video / download_audio (mp3): save it to JARVIS's Downloads folder in the background, and you get
-    a message when it's done; pause: pause or resume whatever is playing; next: skip to the next track."""
-    if action in ("pause", "next"):
-        screen.press("playpause" if action == "pause" else "nexttrack")  # the media keys: work for YouTube in Chrome and other players
-        return "Done."
+    a message when it's done; downloads: how far each download is; cancel: stop a download (query = its number, or empty for all) and
+    delete its unfinished files; pause, resume, next: for whatever plays on the PC, in any app or tab, without bringing it to the front
+    (surer than the player's own button); when several play, query = words from the title of the YouTube tab to pause or resume; playing: what plays now. browser, profile: for play, whenever the user names one, as in open_chrome."""
+    name, folder, wrong = _where(browser, profile) if action == "play" else (None, "", "")
+    if wrong:
+        return wrong
+    if action in ("pause", "resume") and query.strip():
+        return _tab_player(query, action == "resume")
+    if action in ("pause", "resume", "next", "playing"):
+        (was, title), (now, after) = sound.player("" if action == "playing" else action)
+        if not was:
+            return ("Error: nothing was done. Windows lists no player: nothing plays with sound. If a tab shows a video (muted, or not started yet), "
+                    f"computer look and press its button named {'Play' if action == 'resume' else 'Pause' if action == 'pause' else 'Next'}.")
+        others = [f'"{t.title[:60]}"' for w in uia.windows() for t in uia.tabs(w.hwnd) if t.plays and title not in t.title]
+        also = f" Other tabs that play sound: {'; '.join(others)}." if others else ""
+        if action == "playing":
+            return f'{now}: "{title}".{also}'
+        if action == "next":
+            return f'Next one: "{after}" ({now}).' if after != title else f'Error: "{title}" is still on ({now}): it has no next one, or did not take the order.'
+        want = "Playing" if action == "resume" else "Paused"
+        if (now == "Playing") != (want == "Playing"):
+            return f'Error: "{title}" is still {now}: it did not take the order. Use computer on its own window.'
+        return (f'{want} now: "{title}".' if was != now else f'It was already {now}: "{title}". Nothing was pressed.') + also
+    if action == "downloads":
+        return "\n".join(_job_line(n, j) for n, j in _jobs.items()) or "No downloads since JARVIS started."
+    if action == "cancel":
+        running = {n: j for n, j in _jobs.items() if j["state"] == "downloading" and (not query.strip() or query.strip("# ") == str(n))}
+        for j in running.values():
+            j["stop"].set()  # the download stops at its next chunk, within a second or two, and cleans up after itself
+        return f"Cancelling: {', '.join(f'#{n}' for n in running)}." if running else "Error: no running download matches; see downloads."
     if not query.strip():
         return "Error: say what to find (words or a YouTube link)."
+    if action == "play" and re.fullmatch(r"(www\.)?you ?tube(\.com)?/?", query.strip(), re.I):
+        return _show("https://www.youtube.com", "YouTube", name, profile=folder)  # "open YouTube": the site, not some video found for that word (it did that, 15 Dec)
     if action == "search":
         return "\n".join(map(_yt_line, _yt_search(query, 5))) or f"Nothing found on YouTube for '{query}'."
     link = YOUTUBE_URL.search(query)
@@ -640,28 +1092,494 @@ def youtube(action: str, query: str = "") -> str:
         return f"Error: nothing found on YouTube for '{query}'."
     url = link[0] if link else f"https://www.youtube.com/watch?v={found['id']}"
     if action == "play":
-        try:
-            os.startfile("chrome", arguments=f'"{url}"')
-        except OSError:  # no Chrome: the default browser
-            os.startfile(url)
-        return f"Playing: {_yt_line(found) if found else url}"
+        # in a tab of its own: in the open YouTube tab it took the place of the lecture the user was watching (16 Dec)
+        return f"Video: {_yt_line(found) if found else url}\n{_show(url, 'YouTube', name, new=True, profile=folder)}\n{_started()}"
     if action in ("download_video", "download_audio"):
-        threading.Thread(target=_yt_download, args=(url, action == "download_audio"), daemon=True).start()
-        return f"Downloading in the background to {core.DOWNLOADS}: {_yt_line(found) if found else url}. You'll get a message when it's done."
-    return "Error: action must be play, search, download_video, download_audio, pause or next."
+        n = len(_jobs) + 1
+        _jobs[n] = {"title": found["title"] if found else url, "files": set(), "done": 0, "total": 0, "state": "downloading",
+                    "stop": threading.Event()}
+        threading.Thread(target=_yt_download, args=(url, action == "download_audio", n), daemon=True).start()
+        return (f"Download #{n} started in the background to {core.DOWNLOADS}: {_yt_line(found) if found else url}. "
+                "You'll get a message when it's done; downloads shows its progress, cancel stops it.")
+    return "Error: action must be play, search, download_video, download_audio, downloads, cancel, pause, resume, next or playing."
 
 
-# Computer use: JARVIS aims by describing the target in words; Gemini finds it on a screenshot (0-1000 grid, what Gemini is trained on)
+def _tab_player(words, play):
+    """Pause or resume the video of the one tab with these words in its title, by the player's own button; the tab that showed comes back.
+    Windows knows only one player of each browser, so a second one is reached through its tab."""
+    hits = _tabs_named(words)
+    if len(hits) != 1:
+        sounding = [_tab_line(t.title, t.selected, t.plays) for w in uia.windows() for t in uia.tabs(w.hwnd) if t.plays]
+        return ("Error: nothing was done. " + (f"Several tabs fit '{words}': {'; '.join(t.title[:80] for _, t in hits)}." if hits else f"No open tab has '{words}' in its title.")
+                + (f" Tabs that play sound: {'; '.join(sounding)}." if sounding else ""))
+    (w, t), = hits
+    showed, link = next((x for x in uia.tabs(w.hwnd) if x.selected), None), uia.address(w.hwnd)
+    behind = showed and showed.title != t.title
+    if not uia.choose(t):
+        return f'Error: nothing was done. The tab "{t.title[:80]}" can\'t be shown.'
+    try:
+        button, end = lambda: uia.page_part(w.hwnd, "ytp-play-button"), time.time() + 5
+        while not (here := uia.address(w.hwnd, 1, t.title)) or behind and here == link or not button():  # the page of the tab before is there a moment longer
+            if time.time() > end:
+                return f'Error: nothing was done. No YouTube player can be read in the tab "{t.title[:80]}". computer close closes that tab alone.'
+            uia.activate(w.hwnd)  # a browser tells nothing of its page while another window covers it
+        runs = lambda: button().lower().startswith("pause")  # the button is named after what it does
+        if runs() == play:
+            return f'It was already {"playing" if play else "paused"}: "{t.title[:80]}". Nothing was pressed.'
+        uia.page_part(w.hwnd, "ytp-play-button", press=True)
+        end = time.time() + 3
+        while runs() != play:
+            if time.time() > end:
+                return f'Error: "{t.title[:80]}" did not take the order: its button still says {button()!r}.'
+            time.sleep(0.2)
+        others = [f'"{x.title[:60]}"' for v in uia.windows() for x in uia.tabs(v.hwnd) if x.plays and x.title != t.title]
+        return f'{"Playing" if play else "Paused"} now: "{t.title[:80]}".' + (f" Still playing: {'; '.join(others)}." if others else "")
+    finally:
+        if behind:
+            uia.choose(showed)
+
+
+def _started():
+    """Whether the video just opened really plays. Windows lists what plays with sound; a muted one is told by its own seek bar moving on.
+    The big Play button is in the page only while a video hasn't started (a browser may wait for a click): it is pressed for the user."""
+    end, at, moves = time.time() + START, "", 0
+    while time.time() < end:
+        if w := uia.front():
+            try:
+                if sound.player(title=w.title)[1][0] == "Playing":
+                    return "It plays now."
+            except (OSError, subprocess.SubprocessError):  # this Windows doesn't tell
+                pass
+            now = uia.page_part(w.hwnd, "ytp-progress-bar")
+            moves, at = moves + bool(at and now and now != at), now or at
+            if moves > 1:
+                return "It plays now, but without sound: its own player is muted. Its Unmute button (computer look) turns the sound on."
+            uia.page_part(w.hwnd, "ytp-large-play-button", press=True)
+        time.sleep(0.3)
+    return "It is open, but it does NOT play yet, as far as can be seen: computer look shows why. Don't tell the user it plays."
+
+
+START = 8  # seconds an opened video gets to start
+
+
+# Computer use: JARVIS reads the window in front through UI Automation (uia.py) and acts on its controls by number. For what that tree
+# doesn't show it describes the target in words and Gemini finds it on a screenshot (0-1000 grid, what Gemini is trained on).
 POINT = ('Find this on the screenshot: {target}\nAnswer with only JSON {{"point": [y, x]}}, numbers 0-1000 across the whole image '
          '(y from the top, x from the left), at the centre of it. If it is not on the screen, answer {{"point": null}}.')
 LOOK = ("Describe the screen for someone who will operate it with the mouse: which app and window is in front, the main text, "
         "the buttons, fields and menus you see, and what is selected or has the focus.")
+NUMBER = re.compile(r"\[?#?(\d+)\]?")
+SEVERAL = re.compile(r"\[?#?\d+\]?(?:[\s,]+\[?#?\d+\]?)+")  # "5 5 12 7": numbers clicked one after another
+NOT_TEXT = {"button", "checkbox", "link", "list item", "menu item", "radio button", "slider", "tab", uia.BROWSER_TAB, "tree item", "column header"}
 overlay = screen.Overlay()
-_hands = {"at": None, "last": 0.0}  # where JARVIS left the pointer: if the user moves it, they have taken over
+_hands = {"at": None, "last": 0.0}  # where JARVIS left the pointer, to notice the user moving it
+# what the model knows of the screen: the window it read last, its controls by number, its texts, whether its page could be read, and the
+# highest number given. A number stays with its control until the next full list, so an old number can never mean another control
+_last = {"window": None, "items": {}, "texts": set(), "page": True, "top": 0}
+SETTLE = (0.5, 0.5, 0.8)  # seconds before each reading after an action: most buttons answer within half a second, a page takes longer
+LATE = 2.5  # and how much longer a window may take to open, when nothing else has changed
+A_LOT = 20  # controls that appeared or went away: past this the screen is a new one, and gets a full list
+NO_PAGE = "(The page itself can't be read yet, only the window's own buttons. Look again in a moment; if it stays so, look with a question.)"
+STILL, PATIENCE = 1.5, 15  # seconds the user's mouse must rest before JARVIS goes on, and the longest JARVIS waits for that
+
+
+def _wait_for_user():
+    """The user moved the mouse since JARVIS's last step: wait until it rests, so the two don't fight over it, then go on by itself
+    (the user's wish, 2026-12-15: asking "shall I go on?" each time stopped the work). Returns a note for the result, or ''."""
+    if not (_hands["at"] and time.time() - _hands["last"] < 120):
+        return ""
+    (x0, y0), here = _hands["at"], screen.cursor()
+    if abs(here[0] - x0) + abs(here[1] - y0) <= 40:
+        return ""
+    since = start = time.time()
+    while time.time() - since < STILL and time.time() - start < PATIENCE:
+        time.sleep(0.2)
+        if (now := screen.cursor()) != here:
+            here, since = now, time.time()
+    core.log("tool", f"(mouse hila: {time.time() - start:.1f} s us ke rukne ka intezar)")
+    return " (The user had moved the mouse; you waited until it rested and went on: look again if the screen may have changed.)"
+
+
+def _no_window(target):
+    return f"Error: no open window matches '{target}'. Open: " + "; ".join(str(w) for w in uia.windows()[:15])
+
+
+def _tabs_named(target):
+    """[(window, tab)] of the browser tabs with these words in their titles, front window first; the one titled exactly so, if there is one."""
+    words = " ".join(w for w in re.findall(r"\w+", target.lower()) if w not in ("tab", "window", "chrome", "beta", "edge", "brave", "browser", "in", "the"))
+    found = [(w, t) for w in uia.windows() for t in uia.tabs(w.hwnd) if _has_words(t.title, words)]
+    exact = [(w, t) for w, t in found if t.title.lower() in (words, target.strip().lower())]
+    return exact if len(exact) == 1 else found
+
+
+def _switch_tab(target):
+    """The browser window in which a tab with these words in its title was brought up, or None."""
+    w, t = next(iter(_tabs_named(target)), (None, None))
+    return uia.Window(w.hwnd, t.title, w.app) if t and uia.choose(t) else None
+
+
+def _close_tab(target):
+    """Close the one browser tab with these words in its title and say what is still open; None when no tab has them."""
+    hits = _tabs_named(target)
+    if not hits:
+        return None
+    if len(hits) > 1:
+        return "Error: several tabs fit, none was closed: " + "; ".join(f'"{t.title[:80]}"' for _, t in hits) + ". Name one by more of its title, or ask which."
+    (w, t), = hits
+    if not core.allowed(f'Screen: close the tab "{t.title[:80]}"'):
+        return NO
+    done = uia.close_tab(w.hwnd, t)
+    left = "; ".join(_tab_line(x.title, x.selected, x.plays) for x in uia.tabs(w.hwnd)[:20])
+    return (f'Closed the tab "{t.title[:80]}".' if done else f'The tab "{t.title[:80]}" is still open, perhaps asking about unsaved work: look at it.') + (
+        f" Tabs open in that window now: {left}" if left else " It was the last one, so its window closed too.")
+
+
+def _secret_call(name, args):
+    """Whether this call types into a password field: the log, the overlay and the confirm question then show dots instead."""
+    if args.get("action") != "type" or not args.get("text") or name not in ("computer", "browser"):
+        return False
+    target = args.get("target", "")
+    if name == "browser":
+        return bool(uia.SECRET_FIELD.search(target))
+    try:
+        c = _numbered(target) if target else None
+    except LookupError:
+        c = None
+    return c.kind == "password field" or bool(uia.SECRET_FIELD.search(c.name)) if c else bool(uia.SECRET_FIELD.search(target)) or not target and (
+        uia.typing_secret() or any(c.kind == "password field" for c in _last["items"].values()))  # the keyboard may still be in JARVIS's own window
+
+
+def _front():
+    uia.OWN = {overlay._proc.pid} if overlay._proc else set()  # the glow overlay is JARVIS too
+    return uia.front()
+
+
+def forget_numbers():
+    """The model no longer has the list its numbers come from, so a number would be a guess (one hit Play for Pause, 15 Dec): look again."""
+    _last["items"] = {}
+
+
+def _know(window, items, reads, page):
+    _last.update(window=window, items=items, texts={c.name for c in reads}, page=page, top=max(items, default=_last["top"]))
+
+
+def _look():
+    """The window in front, its numbered controls and the text it shows; remembered for clicks by number. None when the app shows
+    UI Automation next to nothing (a game, a canvas): then a screenshot has to do."""
+    w = _front()
+    if not w:
+        return None
+    acts, reads, page = uia.controls(w.hwnd)
+    if len(acts) + len(reads) < 3:
+        return None
+    _know(w, dict(enumerate(acts, 1)), reads, page)
+    lines, texts = [f"Window in front: {w}"] + _listing(_last["items"]), [c.name for c in reads]
+    if len(texts) > TEXTS:  # the newest message of a chat is at the bottom
+        texts = texts[:TEXTS // 3] + ["…"] + texts[-TEXTS * 2 // 3:]
+    if uia.in_front(w.hwnd) and (at := uia.focus(w.hwnd)[0]).kind:
+        lines.append(f"The keyboard is in: {at}" if at.kind in uia.TYPED else "The keyboard is in no text field.")
+    return "\n".join(lines + (["Text: " + " | ".join(texts)] if reads else []) + ([] if page else [NO_PAGE]))
+
+
+SHOWN, TEXTS = 120, 45  # controls and texts that a list names
+
+
+def _listing(items):
+    """The lines that tell the model what it can act on. A browser's tabs take one line, not two numbers each (they filled 39 of 90, 15 Dec),
+    and when a window has more than SHOWN controls, what says least goes first: icons, groups, then rows and links. Buttons and fields
+    always stay; the rest keeps its number and is found by its name."""
+    tabs = [_tab_line(c.name, c.state == "selected", c.value) for c in items.values() if c.kind == uia.BROWSER_TAB]
+    shown = {n: c for n, c in items.items() if c.kind != uia.BROWSER_TAB}
+    every = len(shown)
+    for kind in ("image", "group", "item", "list item", "link"):
+        if (over := len(shown) - SHOWN) > 0:
+            same = [n for n, c in shown.items() if c.kind == kind]
+            for n in same[:over] if kind == "group" else same[-over:]:  # of a chat's messages the newest, at the bottom, stay
+                del shown[n]
+    return (["Tabs of this browser (switch or close one by its title): " + " | ".join(tabs)] if tabs else []) + [f"[{n}] {c}" for n, c in shown.items()] + (
+        [f"({every - len(shown)} more icons, groups and rows are not listed: click one by its name.)"] if every > len(shown) else [])
+
+
+def _in_hand():
+    """Bring the window being worked on in front, for keys and the wheel go to whichever window has the keyboard: JARVIS's own after the user
+    pressed its mic (15 Dec: five messages were typed into it and reported as sent). Raises LookupError when it can't be that window: what is
+    in front then is one the model hasn't read, and an action meant for the other would hit anything in it (15 Dec: "OK" of a question that
+    had closed, pressed in a chat; "Hide" in the user's editor). When the other is gone, or a question or file window stands before it, the
+    error holds the list of what is there now."""
+    w, known = _front(), _last["window"]
+    if not w:
+        raise LookupError("no window is open to do that in")
+    if known and known.hwnd != w.hwnd:
+        closed = uia.gone(known.hwnd)
+        if closed or uia.dialog(w.hwnd):
+            _last["window"] = None
+            uia.activate(w.hwnd)
+            raise LookupError(f"nothing was typed or pressed: {known} " + ("has closed meanwhile" if closed else "now has another window before it")
+                              + ". Go on from what is there now.\n" + (_look() or f"In front is {w}, whose controls can't be read: look with a question."))
+        raise LookupError(f"nothing was typed or pressed: you last worked in {known}, and the window in front is now {w}. Use switch to bring up the one you mean")
+    if not (uia.activate(w.hwnd) and uia.in_front(w.hwnd)):
+        raise LookupError(f"nothing was typed or pressed: {w} can't be brought to the front")
+    return w
+
+
+def _squash(text):
+    """Only the letters and digits: an editor may change spaces, quotes and smileys. For a text without any, the text itself."""
+    return re.sub(r"[\W_]+", "", text).lower() or "".join(text.split())
+
+
+SEARCH_BOX = re.compile(r"\W*(search|find|address and search|تلاش|खोज)", re.I)  # how the name of one starts
+
+
+def _write(text, enter, secret, clear=False, name=""):
+    """Type where the keyboard is, and read the field to see that the text got there; Enter is pressed only then. Returns the sentence that
+    says so. Raises LookupError when it didn't, so that nothing is called sent that wasn't (the user, 15 Dec: "it lied three times").
+    clear: what the field holds is selected first, so that the text replaces it. name: the saved secret in the text: the user is asked
+    first when this is no place for it."""
+    hwnd = _last["window"].hwnd
+    if text.endswith("\n"):
+        text, enter = text.rstrip("\n"), True
+    place, had = uia.focus(hwnd)
+    if place.kind in NOT_TEXT or place.kind == "page":
+        raise LookupError("nothing was typed: the keyboard is in no text field. Look, and give the number of the field as target")
+    if re.fullmatch(r"(\{\w+\}\s*)+", text):
+        raise LookupError("nothing was typed: those are keys, not text. Use action key, or clear = True to replace what a field holds")
+    if name:
+        link = uia.address(hwnd)
+        if not _fits(name, place.kind == "password field", link, "" if uia.tabs(hwnd) else str(_last["window"])):
+            if not core.confirm(f"Aap ka saved secret '{name}' yahan likhun?\n{place.name or 'field'} · {link or _last['window']}"[:300], voice=True):
+                raise LookupError("nothing was typed. " + NO)
+            if not (uia.activate(hwnd) and uia.in_front(hwnd)) or uia.focus(hwnd)[0].name != place.name:  # the question took the keyboard
+                raise LookupError("nothing was typed: the field lost the keyboard while the user was asked. Look, and type into the field again")
+    message = (hwnd, place.name, _squash(text))
+    if enter and time.time() - _sent.pop(message, 0) < TWICE:
+        raise LookupError(f"nothing was typed: exactly this was sent from {place} moments ago, and it went. If the user only repeated themselves, "
+                          "tell them it is sent. If they do want it there a second time, make the same call again")
+    held, dialog, search = "", uia.dialog(hwnd), bool(SEARCH_BOX.match(place.name))
+    if dialog and re.match(r"[A-Za-z]:[\\/]", text) and not Path(text).exists() and not any((c.kind, c.name) == ("button", "Save") for c in _last["items"].values()):  # "Saved Games" is a folder
+        raise LookupError(f"nothing was typed: there is no file {text}. {_newest_files()} Give the path exactly as a tool told it, or use find_files")
+    if clear or search or dialog and re.match(r"[A-Za-z]:[\\/]", text):  # a file's path stands alone in a file window, and so do words to search for
+        screen.press("ctrl+a")
+        had = had and ""
+    elif had and had.strip() and not secret:
+        held = f' It already held "{" ".join(had.split())[-60:]}"; clear = True would replace that.'
+    want = _squash(text.split("\n")[-1])  # a chat may have sent the lines above it already
+    inside = lambda now: _squash(now or "").count(want)
+    before, sure = inside(had), had is not None and bool(want)
+    screen.type_text(text)
+    end = time.time() + 2 + len(text) / 200
+    while sure:
+        time.sleep(0.15)
+        at, now = uia.focus(hwnd)
+        if inside(now) > before:
+            break
+        if (at.kind, at.name) != (place.kind, place.name):  # boxes that pass the keyboard on, such as a code's: no telling
+            sure = False
+        elif time.time() > end:
+            says = "" if secret else f' It says "{" ".join((now or "").split())[-80:]}".'
+            raise LookupError(f"the text did NOT arrive in {place}.{says} " + ("Enter was not pressed: nothing was sent. " if enter else "") + "Look before you try again")
+    where = f" into {place}" if place.kind else ""
+    unread = ("A password field doesn't give its text back; what the window shows next tells whether it was right." if place.kind == "password field" else
+              "Whether it was taken can't be read: look with a question before you report it.")
+    if not enter:
+        return f"Typed {len(text)} characters{where}" + (f", and they are in it.{held}" if sure else f". {unread}")
+    time.sleep(0.2)
+    bar = uia.address_bar(hwnd)
+    if bar != text and bar.startswith(text):  # a browser completed it to another page from its history: Enter would open that one
+        screen.press("delete")
+    screen.press("enter")
+    end = time.time() + 2.5
+    while dialog and time.time() < end:  # a dialog closes when it took the text, and stays or asks when it didn't: no message is sent there
+        time.sleep(0.15)
+        if uia.gone(hwnd):
+            return f"Typed {len(text)} characters{where}, pressed Enter, and that window took it and closed."
+        if not uia.enabled(hwnd):
+            break
+    if dialog:
+        return f"Typed {len(text)} characters{where} and pressed Enter, but that window is still there: what it says now tells why."
+    if not sure:
+        return f"Typed {len(text)} characters{where} and pressed Enter. {unread}"
+    if search:  # it keeps its words: waiting for them to go, as a message does, cost 2.5 s each time
+        return f"Typed {len(text)} characters{where} and pressed Enter: a search, no message."
+    while time.time() < end:
+        time.sleep(0.15)
+        at, now = uia.focus(hwnd)
+        if inside(now) <= before:
+            if not secret:
+                _sent[message] = time.time()
+            return f"Typed {len(text)} characters{where}, pressed Enter, and the field has let go of them.{held}"
+    return (f"Typed {len(text)} characters{where} and pressed Enter, but the field still holds them. In a search or a document that is normal; "
+            f"a message has NOT been sent.{held}")
+
+
+def _newest_files():
+    """The files that came last into the Downloads folders: when a path is wrong, the one that is meant is mostly among them."""
+    files = [f for folder in (core.DOWNLOADS, core.HOME / "Downloads") if folder.is_dir() for f in folder.iterdir() if f.is_file() and not f.name.startswith(".")]
+    return "The newest downloads: " + "; ".join(map(str, sorted(files, key=lambda f: f.stat().st_mtime, reverse=True)[:6])) + "." if files else ""
+
+
+def _calm(least=2, most=6):
+    """Wait until the window in front stops changing: after a file window has closed the app takes a moment to show the file."""
+    start, last = time.time(), None
+    while time.time() - start < most:
+        time.sleep(0.5)
+        try:
+            now = (w := _front()) and [re.sub(r"\d+", "#", c.name) for c in uia.controls(w.hwnd)[0]]
+        except LookupError:  # it is closing
+            now = None
+        if now and now == last and time.time() - start >= least:
+            return
+        last = now
+
+
+_sent, TWICE = {}, 120  # what was sent from which field and when; seconds in which the same again is more likely a repeated sentence than a wish
+
+
+def _showing_text(text):
+    """What the last reading of the window shows with this text in it, other than the fields."""
+    want = _squash(text.strip().split("\n")[-1])[:40]
+    return [str(c) for c in [*_last["items"].values(), *_last["texts"]] if want and getattr(c, "kind", "") not in uia.TYPED
+            and want in _squash(c if isinstance(c, str) else f"{c.name} {c.value}")]
+
+
+def _arrived(text, before):
+    """Whether a text that was just entered shows in the window now. before: where it showed already."""
+    now = _showing_text(text)
+    if fresh := [c for c in now if c not in before]:
+        return f"\nThe text shows in the window: {fresh[0]}."
+    return f"\nThe text shows in the window, but it did before too: {now[0]}." if now else (
+        "\nThe text does not show in the window. If it was a message, it is not certain that it was sent: look before you report it.")
+
+
+def _match(known, acts):
+    """Find the controls the model knows by number in a new reading: {number: (the control now, whether it is still the same one)}.
+    The same one: its name is unchanged, or only its digits are and no other is named like it (a clock, a counter). Several with one name
+    ("More" on every row) are told apart by the nearest control with a name of its own: where that moved, they moved too.
+    Another name in the same place: a changed control, so not the same one. A number that is missing is gone."""
+    place = lambda c, x, y: abs(c.center[0] - x) <= 12 and abs(c.center[1] - y) <= 12
+    exact, shape = lambda c: (c.kind, c.name), lambda c: (c.kind, re.sub(r"\d+", "#", c.name))
+    left, pairs = dict(enumerate(acts)), {}
+
+    def alone(key):
+        """Controls that are the only one with their name, then and now."""
+        then, now = {}, {}
+        for n, c in known.items():
+            then.setdefault(key(c), []).append(n)
+        for i, c in enumerate(acts):
+            now.setdefault(key(c), []).append(i)
+        return [(then[k][0], now[k][0]) for k in then if len(then[k]) == 1 and len(now.get(k, [])) == 1]
+
+    def pair(n, i, same):
+        pairs[n] = left.pop(i), same
+    for key in (exact, shape):
+        for n, i in alone(key):
+            if n not in pairs and i in left:
+                pair(n, i, True)
+    anchors = [(known[n], c) for n, (c, _) in pairs.items()] + [(known[n], None) for n in known if n not in pairs
+                                                                and sum(exact(known[n]) == exact(c) for c in known.values()) == 1]
+    for n, c in known.items():
+        if n in pairs:
+            continue
+        (x, y), near = c.center, min(anchors, key=lambda a: abs(a[0].center[0] - c.center[0]) + abs(a[0].center[1] - c.center[1]), default=None)
+        if near and not near[1]:
+            continue  # its neighbour is gone: no telling which of them this is now
+        if near:
+            x, y = x + near[1].center[0] - near[0].center[0], y + near[1].center[1] - near[0].center[1]
+        if (i := next((i for i, o in left.items() if exact(o) == exact(c) and place(o, x, y)), None)) is not None:
+            pair(n, i, True)
+    for n, c in known.items():
+        if n not in pairs and (i := next((i for i, o in left.items() if o.kind == c.kind and exact(o) != exact(c) and place(o, *c.center)), None)) is not None:
+            pair(n, i, False)
+    return pairs
+
+
+def _flipped(old, new):
+    """A switch that went on or off, a menu that opened or closed: pressing it now would do the opposite of what the model meant."""
+    return old.state != new.state and not {old.state, new.state} <= {"", "selected"}
+
+
+def _before():
+    """Ahead of an action on a window the model hasn't read: read it, so that what the action changes can be told. Its numbers go on from
+    the last list, so none of them can be mistaken for one of those."""
+    w = _front()
+    if w and not (_last["window"] and _last["window"].hwnd == w.hwnd):
+        acts, reads, page = uia.controls(w.hwnd)
+        _know(w, dict(enumerate(acts, _last["top"] + 1)), reads, page)
+
+
+def _outcome(action):
+    """What an action changed, read back from the window: the model reports this instead of assuming that it worked (15 Dec: it pressed
+    Mute and Pause twice, each undoing the last, and called both done)."""
+    known, window, seen = _last["items"], _last["window"], None
+    for pause in SETTLE:
+        time.sleep(pause)
+        w = _front()
+        if not (w and window and w.hwnd == window.hwnd):
+            break
+        try:
+            acts, reads, page = uia.controls(w.hwnd)
+        except LookupError:  # it is closing
+            continue
+        if _last["page"] and not page:
+            return "\n" + NO_PAGE
+        pairs = _match(known, acts)
+        taken = {id(c) for c, _ in pairs.values()}
+        new = [c for c in acts if id(c) not in taken]
+        said = lambda c: (c.name, c.state, "" if c.kind == "link" else c.value)  # a link's address changes by itself
+        changed = [n for n in sorted(pairs) if said(known[n]) != said(pairs[n][0])]
+        texts = [c.name for c in reads if c.name not in _last["texts"]]
+        seen = (w, acts, reads, page, pairs, new, changed, texts, [n for n in known if n not in pairs])
+        counter = lambda n: re.sub(r"\d+", "#", str(known[n])) == re.sub(r"\d+", "#", str(pairs[n][0]))
+        left = any(c.kind == "menu item" and n not in pairs for n, c in known.items())
+        if new or texts or not left and not all(map(counter, changed)):
+            break  # more than a clock or a counter moved. A menu that went away may be opening something: what else changed is no answer yet
+    else:
+        end = time.time() + LATE
+        while (w := _front()) and w.hwnd == window.hwnd and action in ("click", "double_click") and time.time() < end:
+            time.sleep(0.15)  # nothing so far: a file window may still be coming (15 Dec: it was missed, and JARVIS went looking elsewhere)
+    if not w:
+        return " No window is in front now."
+    if not seen or w.hwnd != window.hwnd:
+        for pause in SETTLE:  # a dialog is there before its buttons are
+            if listed := _look():
+                return "\n" + listed
+            time.sleep(pause)
+        return f"\nIn front now: {w}. Its controls can't be read: look with a question to see it."
+    w, acts, reads, page, pairs, new, changed, texts, gone = seen
+    if len(acts) + len(reads) < 3:
+        return f" In front now: {w}. Its controls can't be read: look with a question to see the result before you report it."
+    if len(new) + len(gone) + sum(not same for _, same in pairs.values()) > A_LOT:
+        time.sleep(0.7)  # let it finish drawing
+        return "\nThe screen is a different one now:\n" + (_look() or "its controls can't be read; look with a question.")
+    numbers = dict(zip(range(_last["top"] + 1, _last["top"] + 1 + len(new)), new))
+
+    def line(n):
+        old, now = known[n], pairs[n][0]
+        return f"[{n}] {old} is now {now}" if str(old) != str(now) else f'[{n}] {now.kind} "{now.name}" now ends with "{now.value[-80:]}"'
+    matters = [n for n in changed if not pairs[n][1] or _flipped(known[n], pairs[n][0])]  # every renamed or switched one is told: its number stays in use
+    parts = [*map(line, matters + [n for n in changed if n not in matters][:12])]
+    if numbers:
+        parts.append("new: " + ", ".join(f"[{n}] {c}" for n, c in numbers.items()))
+    if gone:
+        parts.append("gone: " + ", ".join(f"[{n}] {known[n].kind} \"{known[n].name}\"" for n in gone))
+    if texts:
+        parts.append("new text: " + " | ".join(texts[:8]))
+    top = _last["top"] + len(new)
+    _know(w, {**{n: c for n, (c, _) in pairs.items()}, **numbers}, reads, page)
+    _last["top"] = top
+    return f" In front now: {w}.\n" + ("Changed: " + "; ".join(parts) + "." if parts else
+                                       "Nothing on the screen changed" + ("." if action in ("move", "type") else  # what was typed has been read back already
+                                       ", so it may have had no effect. Don't repeat it blindly: look first."))
+
+
+def _shot():
+    """A screenshot with the window being worked on in front of JARVIS's own."""
+    if w := _front():
+        uia.activate(w.hwnd)
+    return screen.grab()
 
 
 def _aim(target):
-    answer = vision(screen.grab(), POINT.format(target=target))
+    answer = vision(_shot(), POINT.format(target=target))
     m = re.search(r'"point"\s*:\s*\[\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\]', answer or "")
     if not m:
         raise LookupError(f"'{target}' is not on the screen; use look to see what is there, or describe it differently")
@@ -669,61 +1587,235 @@ def _aim(target):
     return x, y
 
 
+def _numbered(target):
+    """The control a number from the last look stands for, or None when target isn't a number."""
+    if not (m := NUMBER.fullmatch(target.strip())):
+        return None
+    if int(m[1]) not in _last["items"]:
+        raise LookupError(f"there is no [{m[1]}] in the last look: look again")
+    return _last["items"][int(m[1])]
+
+
+def _point(target):
+    """Desktop fractions to act at, and a note on what is there when that isn't sure. A number from the last look: its window is brought in
+    front and read again, and only if that control is still there, unchanged and uncovered. Words: the control with that name in the window
+    in front; several with it are told with their numbers, not guessed between. None: Gemini on a screenshot."""
+    if c := _numbered(target):
+        n, hwnd = int(NUMBER.fullmatch(target.strip())[1]), _last["window"].hwnd
+        uia.activate(hwnd)
+        acts, _, page = uia.controls(hwnd)
+        now, same = _match(_last["items"], acts).get(n, (None, False))
+        if not now:
+            raise LookupError(f"[{n}] {c} was not pressed: " + ("it is no longer on the screen. Look again" if page else "it can't be found. " + NO_PAGE))
+        if not same or _flipped(c, now):
+            _last["items"][n] = now
+            raise LookupError(f"[{n}] was not pressed: it was {c} when you read it and is now {now}. If that is already what the user wants, "
+                              f"it is done; if not, use [{n}] again")
+        if not uia.shows(hwnd, now):
+            raise LookupError(f"[{n}] {c} was not pressed: something covers it. Look again")
+        _spare_tabs(now, _last["window"])
+        return *uia.fraction(*now.center), ""
+    acts = []
+    if w := _front():
+        uia.activate(w.hwnd)
+        acts = uia.controls(w.hwnd)[0]
+        if hits := uia.find(acts, target):
+            if len(hits) > 1:
+                raise LookupError(f"nothing was pressed: {len(hits)} things here fit '{target}': {_with_numbers(hits, acts)}. Give the number of the one you mean")
+            _spare_tabs(hits[0], w)
+            return *uia.fraction(*hits[0].center), ""
+    x, y = _aim(target)
+    size = lambda c: (c.rect[2] - c.rect[0]) * (c.rect[3] - c.rect[1])
+    covers = lambda c: all(a <= b for a, b in zip(uia.fraction(*c.rect[:2]), (x, y))) and all(a >= b for a, b in zip(uia.fraction(*c.rect[2:]), (x, y)))
+    there = min(filter(covers, acts), key=size, default=None)
+    if there:
+        _spare_tabs(there, w)
+    return x, y, f" No control has that name; it was looked for on a picture, and what is at that spot is {there or 'not known'}."
+
+
+def _spare_tabs(control, w):
+    """Raises LookupError when this is the X of a browser window whose tabs should stay (_keeps_tabs)."""
+    if control.name.endswith(uia.WHOLE) and (told := _keeps_tabs([w])):
+        raise LookupError(told.removeprefix("Error: "))
+
+
+def _with_numbers(hits, acts):
+    """These controls of a fresh reading with the numbers the model knows them by, or new ones."""
+    number = {id(c): n for n, (c, same) in _match(_last["items"], acts).items() if same}
+    for c in hits:
+        if id(c) not in number:
+            _last["top"] += 1
+            number[id(c)] = _last["top"]
+            _last["items"][_last["top"]] = c
+    return "; ".join(f"[{number[id(c)]}] {c}" for c in hits[:12]) + (f" and {len(hits) - 12} more" if len(hits) > 12 else "")
+
+
 @tool
-def computer(action: str, target: str = "", text: str = "") -> str:
-    """Use the user's screen like a person, with the mouse and keyboard: for desktop apps, dialogs and anything the other tools can't reach.
-    look: see the screen (target = a question, or empty for an overview). click, double_click, right_click, move: target = the element,
-    described by what is visible: its label or text, its kind (button, field, link, icon, list item) and, if needed, its position or colour.
-    type: text = what to type where the cursor is. key: text = a key or combination, keys joined with + (modifiers first). scroll: target = up or down,
-    text = how many notches (default 5). drag: target = from where, text = to where.
-    Look first, act, and look again after a step that matters. If the user moves the mouse, you are stopped: ask before going on."""
+def computer(action: str, target: str = "", text: str = "", enter: bool = False, clear: bool = False) -> str:
+    """Use the user's PC like a person, with the mouse and keyboard: desktop apps, sites where the user is signed in (in their own browser),
+    dialogs and anything the other tools can't reach.
+    windows: the open windows, with the tabs of each browser. switch: target = words from the title of a window or of a browser tab, or an
+    app's name; brings it to the front and looks at it.
+    close: target = words from a browser tab's title closes that tab alone; a window's title words, that window; an app's name, all its
+    windows. Closes them the way their X button does; use this rather than clicking an X.
+    look: the window in front, a numbered list of its buttons, fields, links and items, and the text it shows; target = a window's name
+    looks at that window instead; target = a question makes it a screenshot, for pictures, colours or an app whose list comes out empty.
+    click, double_click, right_click, move: target = a number from the last look (best), or the thing described in words. Several
+    numbers (target = "5 5 12 7") click one after another in one step: for keypads and forms whose screen doesn't change in between.
+    type: text = what to type into a field (a field's number as target clicks it first; no target types where the keyboard is). The field is
+    read afterwards: if the text did not arrive, the result says so and Enter is not pressed. enter = True presses Enter after it;
+    clear = True replaces what the field already holds (a search box with an old search). A link goes to open_chrome, not into the address bar. key: text = a key or combination, keys joined with + (modifiers first).
+    scroll: target = up or down, text = notches (default 5). drag: target = from, text = to.
+    Each action's result says what changed on the screen, read from the window itself; that, and not the press, tells whether it worked.
+    A number keeps its control until the next full list, and one whose control has changed is not pressed. (on), (off), (expanded) after
+    a control is its state now: a button named Mute mutes, and is called Unmute once the sound is off."""
+    if action in ("windows", "close"):
+        _front()  # counts the glow overlay as JARVIS's own
+    if action == "windows":
+        tabs = lambda w: "; ".join(_tab_line(t.title, t.selected, t.plays) for t in uia.tabs(w.hwnd)[:20])
+        return "\n".join(f"{w}" + (f" · tabs: {open_}" if (open_ := tabs(w)) else "") for w in uia.windows()) or "No windows are open."
+    if action == "close":
+        app = _browser_named(target) or target.strip()  # "Chrome" is the user's own edition of it
+        found = [w for w in uia.windows() if w.app.lower() == app.lower()]
+        if not found and target.strip():
+            w = uia.find_window(target, every=True)
+            if (not w or uia.tabs(w.hwnd)) and (told := _close_tab(target)):  # a browser window is titled like the tab it shows: that tab is meant
+                return told
+            if w and not uia.tabs(w.hwnd) and BROWSER_TITLE.search(w.title):
+                return f"Error: {w} is in full screen, where its tabs can't be told apart. Leave full screen (key esc, or f11) and close again."
+            found = [w] if w else []
+        if not found:
+            return _no_window(target)
+        if told := _keeps_tabs(found):
+            return told
+        if not core.allowed(f"Screen: close {'; '.join(map(str, found))}"):
+            return NO
+        left = [w for w in found if not uia.close(w.hwnd)]
+        return f"Closed {'; '.join(str(w) for w in found if w not in left) or 'nothing'}." + (
+            f" Still open, perhaps asking about unsaved work: {'; '.join(map(str, left))}. Look at it." if left else "")
+    if action == "switch" or action == "look" and target and len(target.split()) <= 5:
+        # "look at Notepad" means that window and its list, not a screenshot of whatever is in front (seen 15 Dec)
+        box = _front()  # a file window or a question isn't among the windows, but the one in front may be it: "Open"
+        w = uia.find_window(target, every=True) or (box if box and uia.dialog(box.hwnd) and _has_words(box.title, target) else None) or (
+            _switch_tab(target) or (uia.find_window(target) if action == "switch" else None))
+        if w:
+            uia.activate(w.hwnd)
+            return f"Switched to {w}.\n" + (_look() or vision(screen.grab(), LOOK))
+        if action == "switch":
+            return _no_window(target)
     if action == "look":
-        return vision(screen.grab(), target or LOOK)
-    if _hands["at"] and time.time() - _hands["last"] < 120:
-        (x0, y0), (x1, y1) = _hands["at"], screen.cursor()
-        if abs(x1 - x0) + abs(y1 - y0) > 40:
-            _hands["at"] = None
-            overlay.hide()
-            return "Stopped: the user moved the mouse, so they are using the PC now. Ask before you go on."
+        if w := _front():
+            uia.activate(w.hwnd)  # covered by another window, such as JARVIS's own, a browser shows nothing of its page
+        return vision(_shot(), target) if target else _look() or vision(_shot(), LOOK)
     verbs = {"click": "Click", "double_click": "Double-click", "right_click": "Right-click", "move": "Pointer", "type": "Typing",
              "key": "Keys", "scroll": "Scroll", "drag": "Drag"}
     if action not in verbs:
-        return "Error: action must be look, click, double_click, right_click, move, type, key, scroll or drag."
-    risky = action in ("click", "double_click") and bool(RISKY_CLICK.search(target))
-    if not core.allowed(f"Screen: {verbs[action].lower()} {target or ''} {text or ''}".strip(), risky=risky):
-        return NO
-    overlay.show(f"{verbs[action]}: {target or text}")
+        return "Error: action must be windows, switch, close, look, click, double_click, right_click, move, type, key, scroll or drag."
+    clicks = action in ("click", "double_click", "right_click")
+    targets = NUMBER.findall(target) if clicks and SEVERAL.fullmatch(target.strip()) else [target]
     try:
-        if action in ("click", "double_click", "right_click", "move"):
+        named = [_numbered(t) for t in targets] if action not in ("scroll", "key") else [None]
+    except LookupError as e:
+        return f"Error: {e}"
+    what = ", ".join(map(str, named)) if all(named) else target
+    if action == "type" and named[0] and named[0].kind in NOT_TEXT:  # seen 15 Dec: an old list's tab number, and the text went into a chat
+        return f"Error: {named[0]} is a {named[0].kind}, not a place to type. Give a field from the last look, or look again."
+    if action == "key" and text.replace(" ", "").lower() in ("alt+f4", "ctrl+shift+w") and (w := _front()) and (told := _keeps_tabs([w])):
+        return told
+    risky, secret = action in ("click", "double_click") and bool(RISKY_CLICK.search(what)), ""
+    if action == "type":
+        try:
+            text, secret = _secret(text)
+        except LookupError as e:
+            return f"Error: {e}."
+    typed = "•••" if secret or _secret_call("computer", {"action": action, "text": text, "target": target}) else text
+    if not core.allowed(f"Screen: {verbs[action].lower()} {what or ''} {typed or ''}".strip(), risky=risky):
+        return NO
+    waited, stopped = _wait_for_user(), ""
+    overlay.show(f"{verbs[action]}: {what or typed}")
+    try:
+        new = not any(named) and not _last["window"]
+        if not any(named):
+            _in_hand()
+            _before()
+        if clicks or action == "move":
             if not target:
-                raise ValueError("say what to click: target = the thing, in words")
-            x, y = _aim(target)
-            if action == "move":
-                screen.move(x, y)
-            else:
-                screen.click(x, y, "right" if action == "right_click" else "left", 2 if action == "double_click" else 1)
-            out = f"Did {action} on '{target}'."
+                raise ValueError("say what to click: target = a number from the last look, or the thing in words")
+            for i, t in enumerate(targets):
+                if i:
+                    time.sleep(0.15)  # the app takes each press before the next
+                try:
+                    x, y, there = _point(t)
+                except LookupError as e:
+                    if not i:
+                        raise
+                    what, stopped = ", ".join(map(str, named[:i])), f" Then stopped: {e}."  # what was pressed stays pressed: say so
+                    break
+                if action == "move":
+                    screen.move(x, y)
+                else:
+                    screen.click(x, y, "right" if action == "right_click" else "left", 2 if action == "double_click" else 1)
+            out = f"Did {action} on {what}.{there}{stopped}"
         elif action == "type":
-            screen.type_text(text)
-            out = f"Typed {len(text)} characters."
+            if target:
+                screen.click(*_point(target)[:2])
+                time.sleep(0.2)
+            shown = _showing_text(text)
+            out = _write(text, enter, typed != text, clear, secret)
+            if "took it and closed" in out:
+                _calm()
         elif action == "key":
             screen.press(text)
             out = f"Pressed {text}."
         elif action == "scroll":
             notches = int(text or 5)
+            if not uia.pointer_over(_last["window"].hwnd):
+                screen.move(*uia.middle(_last["window"].hwnd))  # the wheel turns whatever is under the mouse
             screen.scroll(notches if target == "up" else -notches)
             out = f"Scrolled {target or 'down'} {notches}."
         else:
-            (x1, y1), (x2, y2) = _aim(target), _aim(text)
+            (x1, y1, _), (x2, y2, _) = _point(target), _point(text)
             screen.drag(x1, y1, x2, y2)
-            out = f"Dragged '{target}' to '{text}'."
+            out = f"Dragged {what} to {text}."
     except (LookupError, ValueError, OSError) as e:
         overlay.result(False)
         return f"Error: {e}"
-    time.sleep(0.6)  # let the app react before the next look
     _hands.update(at=screen.cursor(), last=time.time())
-    overlay.result(True)
-    return out
+    overlay.result(not stopped)
+    try:
+        told = _outcome(action)
+        if new and "Window in front:" not in told:  # the first action of all: the model hasn't seen this window, only what changed in it
+            told = ("" if "Changed:" in told else " Nothing on the screen changed.") + "\n" + (_look() or "Its controls can't be read: look with a question.")
+    except LookupError as e:  # the action happened; only its result can't be read
+        told = f" Its result can't be read: {e}."
+    if typed != text:
+        told = told.replace(text, "•••")
+    elif action == "type" and (enter or text.endswith("\n")) and "has let go" in out:
+        told += _arrived(text, shown)
+    core.log("tool", "screen: " + " ".join(told.split())[:400])
+    return out + told + waited
+
+
+@tool
+def volume(to: str = "") -> str:
+    """The PC's volume, exactly. to: empty reads it; a number sets that percentage; +10 or -10 changes it by that much; mute; unmute.
+    The result is what Windows reports afterwards. A video or an app has its own volume besides this one: computer look shows its slider.
+    Use this and not volume keys or commands. Muting the PC silences your voice too."""
+    to, (before, muted) = to.lower().replace("%", "").replace(" ", ""), sound.read()
+    if not to:
+        return f"The PC volume is {before}%" + (" and muted." if muted else ", not muted.")
+    if to in ("mute", "unmute"):
+        sound.write(muted=to == "mute")
+    elif re.fullmatch(r"[+-]?\d+", to):
+        level = min(max(int(to) + (before if to[0] in "+-" else 0), 0), 100)
+        sound.write(level, False if level and level >= before else None)  # asked for sound: muted would stay silent
+    else:
+        return "Error: to must be empty, a number from 0 to 100, +10, -10, mute or unmute."
+    now, quiet = sound.read()
+    if (now, quiet) == (before, muted):
+        return (f"Nothing changed: the PC volume was already {now}%" + (" and muted." if quiet else ", not muted.")
+                + (" That is the highest; if it still sounds quiet, the volume of the video or app itself, or of the speakers, is low." if now == 100 and not quiet else ""))
+    return f"The PC volume was {before}%{' and muted' if muted else ''}; it is now {now}%{' and muted' if quiet else ''}."
 
 
 SAY_GAP = 20  # seconds between spoken updates: one per click flooded the voice and used up its daily quota (2026-12-11)
@@ -740,6 +1832,13 @@ def say(message: str) -> str:
     _said["at"] = time.time()
     core.speak(message)
     return "Said. Keep working."
+
+
+@tool
+def quiet_time(minutes: int = 60) -> str:
+    """The user doesn't want you to speak up by yourself for a while (answers and reminders go on). minutes: for how long; 0 = remarks are welcome again."""
+    aware.pause(max(0, min(int(minutes), 7 * 24 * 60)))
+    return f"No remarks of your own for {minutes} minutes." if minutes > 0 else "Remarks of your own are on again."
 
 
 @tool
@@ -764,10 +1863,10 @@ def worker(action: str, task: str = "", job: str = "", context: str = "", done_w
     return "Error: action must be start, message, cancel or status."
 
 
-ALL = [list_folder, read_file, write_file, find_files, open_item, open_chrome, web_search, download, youtube, browser, screenshot, computer,
-       run_command, memory, reminder, worker, say]
+ALL = [list_folder, read_file, write_file, edit_file, find_files, open_item, open_chrome, web_search, download, youtube, browser, screenshot, computer,
+       volume, run_command, memory, reminder, worker, say, quiet_time]
 FEATURES = {"memory": "memory", "web_search": "search", "reminder": "reminders", "youtube": "youtube", "computer": "computer",
-            "worker": "worker"}  # tool -> its switch
+            "worker": "worker", "quiet_time": "aware"}  # tool -> its switch
 
 
 def active():

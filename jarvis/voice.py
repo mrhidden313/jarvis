@@ -1,16 +1,44 @@
 """Microphone in and voice out, both the way Stonic AI does it: live ears (gemini-3.5-transcribe-live, with Agent.transcribe as the fallback)
 and an expressive voice (Gemini 3.8 TTS, with Edge TTS as the last resort)."""
-import array, asyncio, io, json, math, queue, re, threading, time, wave
+import array, asyncio, difflib, io, json, math, queue, re, threading, time, wave
 from concurrent.futures import ThreadPoolExecutor
 import edge_tts
+import numpy as np
 import sounddevice as sd
 from google import genai
 from google.genai import types
-from . import core
+from . import core, echo, vad
 
 RATE = 16000
+
+
+def _mapper(kind):
+    """Windows' "Sound Mapper" device for "input" or "output": every stream JARVIS opens on it goes to the mic or speaker Windows uses
+    at that moment, so a headset plugged in or out needs no restart. Elsewhere PortAudio's default (None)."""
+    mme = next((h for h in sd.query_hostapis() if h["name"] == "MME"), None)
+    return next((i for i in mme["devices"] if sd.query_devices(i)[f"max_{kind}_channels"]), None) if mme else None
+
+
+MIC, SPEAKER = _mapper("input"), _mapper("output")
 # "ruko", "bas karo", "stop", in Latin, Urdu or Hindi letters, as the first word after "Jarvis"; "Chrome band karo" is an order, not a stop
 STOP = re.compile(r"^\W*(ruk\w*|roko|bas|band|chup\w*|khamosh\w*|stop\w*|enough|cancel|رک\S*|روکو|بس|بند|چپ|سٹاپ|اسٹاپ|रुक\S*|रोको|बस|बंद|चुप|स्टॉप)(\W|$)", re.I)
+# the words that may follow it: "bas karo yaar", "stop it now", "ruko ek minute". With any other word it is an order ("stop the music",
+# "bas, start karo"), which was taken for a stop and ended the task (15 Dec)
+STOP_TAIL = frozenset("""kar karo kardo karein kijiye do dein de den ja jao jaiye jayen ho hojao raho rahein reh ab abhi yaar yar bhai please plz zara
+ek minute minat min second sec it now talking speaking working sab kuch hai na hi itna theek ok okay gaya bohat bahut mat bolo
+کر کرو کردو کریں دو دیں جا جاؤ جاو جائیں ہو رہو اب ابھی یار بھائی پلیز ذرا زرا ایک منٹ سیکنڈ سب کچھ ہے نا ہی اتنا ٹھیک گیا بہت مت بولو
+कर करो करें दो दें जा जाओ हो रहो अब अभी यार भाई प्लीज प्लीज़ ज़रा जरा एक मिनट सेकंड सब कुछ है ना ही इतना ठीक गया बहुत मत बोलो""".split())
+# "aage bolo", "jaari rakho", "go on"; and the small words of someone who listens
+# the same order with more words after it: "stop karo yaar, tum kya kar rahe ho", "ruko, pehle Downloads kholo"; not the name of a thing
+# ("stop wala button"), nor its opposite ("ruko mat")
+STOP_FIRST = re.compile(r"""(?:(?:stop|اسٹاپ|سٹاپ|स्टॉप)\s(?:stop|it|now|اسٹاپ|سٹاپ|स्टॉप|KARO)
+    |(?:bas|بس|बस)\s(?:KARO)|(?:ruk|رک|रुक)\s(?:ja|jao|jaiye|jayen|jaein|جا|جاؤ|جاو|جائیں|जा|जाओ|जाइए)
+    |ruko|rukiye|rukein|roko|رکو|رکیے|رکیں|روکو|रुको|रुकिए|रुकिये|रुकें|रोको)(?!\s(?:mat|wal[aei]|مت|وال[اےی]|मत|वाल[ाेी]))(?:\s|$)""".replace("KARO", r"ka?ro|kar\s?(?:do|dein|den|de)|karein|karen|kijiye|کرو|کر\s?(?:دو|دیں)|کریں|करो|कर\s?(?:दो|दें)|करें"), re.X)
+GO_ON = frozenset("""aage agay aagay bolo bolte bolti raho batao batate jari jaari rakho rakhein continue go on carry phir
+آگے بولو بولتے بولتی رہو بتاؤ جاری رکھو رکھیں پھر आगे बोलो बोलते बोलती रहो बताओ जारी रखो फिर""".split())
+NOD = GO_ON | frozenset("""haan han hanji haanji ji jee hmm hmmm hm mhm mm uh huh acha achha accha theek thik hai ok okay sahi bilkul yes yeah yep right
+good great nice wah zabardast ab abhi ہاں جی ہم ہوں ہمم اچھا ٹھیک ہے اوکے صحیح بالکل واہ زبردست اب ابھی
+हाँ हां जी हम्म हूँ अच्छा ठीक है ओके सही बिल्कुल बिलकुल वाह ज़बरदस्त जबरदस्त अब अभी""".split())
 WAKE = re.compile(r"j+[aeo]+r+\s?[vw]+[iey]*[sz]|جار\s?و\S{0,2}[سز]|जा?र्?\s?व\S{0,2}स", re.I)  # "Jarvis" as the live ears spell it: Latin, Urdu or Hindi letters
 
 # Voice out, the way Stonic AI does it (refrences jarvis/stonic-analysis/01-voice-mouth.md)
@@ -20,7 +48,11 @@ LIVE_MODEL = "gemini-3.8-live"  # no request limit, flatter tone: Stonic's "Stan
 LIVE_RULE = ("You are the voice of JARVIS, a lively and warm assistant. Each message holds one or more pairs: DELIVERY says how to sound, "
              "LINE gives the exact words. Speak every LINE in order, word for word as written, and perform its DELIVERY with real feeling, "
              "like a voice actor: real excitement, real warmth, a smile or a sigh you can hear. "
-             "Never say DELIVERY or the delivery itself, and never answer, add or change anything.")
+             "Never say DELIVERY or the delivery itself, and never answer, add or change anything. ")
+# Replies are Roman Urdu: without this the voice sometimes read it as English words, with an English accent (heard 2026-12-14)
+ACCENT = ("Read Roman Urdu (Urdu written in Latin letters) as natural Pakistani Urdu, the way it is spoken in Pakistan, never with an "
+          "English accent; English words keep their English pronunciation")
+LIVE_RULE += ACCENT + "."
 OUT_RATE = 24000  # both send 16-bit mono PCM at 24 kHz
 SOUNDS = frozenset(  # the TTS model's own sounds; "[laughs]", "[Sigh]", "[soft chuckle]" map onto these
     "argh, breath, heavy breath, exhales, cackle, cheer, chuckle, cough, cry, gasp, giggle, groan, growl, grunt, grr, hiss, laugh, "
@@ -30,6 +62,7 @@ TAG = re.compile(r"\[([A-Za-z][A-Za-z ,'\-]{0,80})\]")  # "[soft and slow]" or "
 # Free tier (seen 2026-12-11): 3 TTS requests a minute and 10 a day per key and model, so a whole reply goes in one request;
 # five keys and two models give ~100 expressive replies a day before Live takes over.
 FRAME = OUT_RATE // 10 * 2  # 0.1 s of audio: played one at a time, so the robot's glow follows the voice
+SAID = 4000  # bytes of audio a letter of the reply takes, about: only to guess how far a line got whose sound hasn't all come in yet
 REST = core.ROOT / ".voice-rest.json"  # keys out for the day stay out after a restart, instead of costing ~0.4 s each on the next reply
 # key number -> Gemini client on the v1alpha API (v1beta doesn't serve the voice models); (key, model) -> time it may be used again
 _clients = {}
@@ -42,35 +75,86 @@ def _rms(pcm):
     return math.sqrt(sum(s * s for s in samples) / max(len(samples), 1))
 
 
+def level(pcm):
+    """How loud the speech in a 16 kHz recording is, in dB: its loudest 0.1 s blocks (90th percentile), so pauses don't pull it down.
+    On the HP headset the user's own words measured 50-61 dB, noise 12-32 dB (2026-12-14)."""
+    blocks = np.frombuffer(pcm, np.int16)[:len(pcm) // 2 // 1600 * 1600].astype(np.float64).reshape(-1, 1600)
+    return float(20 * np.log10(np.percentile(np.sqrt((blocks ** 2).mean(1)), 90) + 1e-9)) if len(blocks) else 0.0
+
+
+def _called(word):
+    """Whether this may be "Jarvis" misheard: "Garmi", "Jaris", "Marzi" (15 Dec). Only good for judging a word before "ruk"."""
+    return len(word) > 3 and any(r in word and difflib.SequenceMatcher(None, word, name).ratio() >= 0.5
+                                 for r, name in (("r", "jarvis"), ("ر", "جاروس"), ("र", "जार्विस")))
+
+
+def _words(text):
+    """The words of what was heard, without "Jarvis" and punctuation."""
+    return [w for w in (w.strip(".,!?؟۔،।…\"'“”‘’-").lower() for w in WAKE.sub(" ", text).split()) if w]
+
+
+def is_nod(text):
+    """Only a sign of listening ("hmm", "acha theek hai") or "go on" ("aage bolo"): nothing that JARVIS should break off its talk for."""
+    words = _words(text)
+    return bool(words) and all(w in NOD for w in words)
+
+
+def is_go_on(text):
+    """"Haan, ab aage bolo": after a stop, JARVIS's talk is wanted after all."""
+    return is_nod(text) and not GO_ON.isdisjoint(_words(text))
+
+
+def _uncalled(words):
+    """(the words without a misheard "Jarvis" at the start, how many that were)."""
+    heard = 0
+    while heard < min(2, len(words) - 1) and _called(words[heard]):
+        heard += 1
+    return words[heard:], heard
+
+
+def stops_first(text):
+    """An order to stop with more words after it: the running task ends, and the whole message then goes to the brain."""
+    return bool(STOP_FIRST.match(" ".join(_uncalled(_words(text))[0])))
+
+
 def is_stop(text):
-    """A short order to stop ("Jarvis ruko", "bas karo"), not a longer message that happens to start with "bas"."""
-    rest = WAKE.sub(" ", text)
-    return bool(STOP.match(rest)) and len(rest.split()) <= 3
+    """An order to stop and nothing else ("Jarvis ruko", "bas karo"), not a message that happens to start with "bas"."""
+    words, heard = _uncalled(_words(text))
+    if heard and words[0] in ("band", "بند", "बंद"):
+        return False  # "... band karo": what was taken for the name may be the thing to close
+    return bool(words) and bool(STOP.match(words[0])) and all(w in STOP_TAIL or STOP.match(w) for w in words[1:])
 
 
-def record(stopped, hold=False, wait=False, speech=None, level=300, quiet_blocks=9, max_seconds=30):
-    """Record 0.1 s blocks until stopped() is true or max_seconds. Without hold it also ends ~0.9 s after the speech stops,
-    or after 8 s with no speech unless wait (hands-free waits). From the first word on, speech(pcm) gets the audio as it comes,
-    starting with the 0.5 s before that word. Returns 16 kHz int16 PCM, or None if nobody spoke."""
-    # shortcut: fixed loudness level, measured on the HP DHE-8008U headset (room noise RMS 0-70); tune `level` if another mic never stops or never starts
+def record(stopped, hold=False, wait=False, speech=None, over=lambda audio, quiet: quiet >= 0.9, level=300, max_seconds=30):
+    """Record 0.1 s blocks until stopped() is true or max_seconds. Without hold it also ends when over(the audio, seconds of silence since
+    the last speech) says so, or after 8 s with no speech (30 s when hands-free waits, so a mic plugged in meanwhile is picked up on the next open).
+    From the first word on, speech(pcm) gets the audio as it comes, starting with the 0.5 s before that word.
+    JARVIS's own voice is taken out of each block (echo.py); Silero tells speech from noise (vad.py), else loudness does.
+    Returns 16 kHz int16 PCM, or None if nobody spoke."""
+    # shortcut: the loudness fallback is a fixed level, measured on the HP DHE-8008U headset (room noise RMS 0-70); tune `level` for another mic
     blocks, audio, spoke, quiet, n, fed = queue.Queue(), bytearray(), False, 0, 0, 0
-    with sd.RawInputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=RATE // 10,
-                           callback=lambda data, *_: blocks.put(bytes(data))):
+    detector = vad.Detector() if vad.on() else None
+    with sd.RawInputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=RATE // 10, device=MIC,
+                           callback=lambda data, *_: blocks.put((bytes(data), time.monotonic()))):
         while not stopped() and len(audio) < max_seconds * RATE * 2:
-            block = blocks.get(timeout=2)
-            loud = (rms := _rms(block)) > level
+            try:
+                block = echo.clean(*blocks.get(timeout=2))
+            except queue.Empty:
+                raise RuntimeError("mic se awaaz aani band ho gayi (device nikal gaya?)") from None
+            rms = _rms(block)
+            loud = detector.speech(block) if detector else rms > level
             core.emit("level", value=round(min(rms / 2500, 1), 2), mic=True)  # the robot glows with the voice it hears
             spoke, quiet, n = spoke or loud, 0 if loud else quiet + 1, n + 1
             audio += block
             if not spoke and not hold:
                 del audio[:-RATE]  # keep 0.5 s from before the first word, not minutes of silence
-                if n > 80 and not wait:
+                if n > (300 if wait else 80):
                     break
                 continue
             if speech:
                 speech(bytes(audio[fed:]))
                 fed = len(audio)
-            if not hold and quiet >= quiet_blocks:
+            if not hold and over(audio, quiet / 10):
                 break
     core.emit("level", value=0, mic=True)
     return bytes(audio) if spoke or (hold and len(audio) > RATE) else None
@@ -97,7 +181,7 @@ STT_MODEL = "gemini-3.5-transcribe-live"
 STT_CONFIG = types.LiveConnectConfig(response_modalities=[types.Modality.TEXT], input_audio_transcription=types.AudioTranscriptionConfig(
     language_hints=types.LanguageHints(language_codes=["ur-PK", "en-US"])))
 FINAL_WAIT = 2.5  # seconds to wait for the final text after the speech ends; Google sends nothing for noise, so no text by then = nothing said
-SETTLED = 1.0  # after a pause Google finishes a sentence by itself, before the end: with nothing unfinished this long after the end, nothing more comes
+SETTLED = 1.9  # after a pause Google finishes a sentence by itself, before the end: with nothing unfinished this long after the last speech, nothing more comes
 
 
 class Ears:
@@ -105,6 +189,7 @@ class Ears:
 
     def __init__(self, heard=lambda words: None):  # heard(the words so far), several times a second while the user speaks
         self._blocks, self._done, self._sent, self.text, self.error = queue.Queue(), threading.Event(), False, "", None
+        self.quiet = 0.9  # seconds of silence the recording ended with
         threading.Thread(target=self._thread, args=(heard,), daemon=True).start()
 
     def feed(self, pcm):
@@ -171,7 +256,7 @@ class Ears:
             await session.send_realtime_input(audio_stream_end=True)  # "write it down now"
             ended.set()
             end = time.time()
-            while not listening.done() and time.time() < end + FINAL_WAIT and not (finals and not interim and time.time() > end + SETTLED):
+            while not listening.done() and time.time() < end + FINAL_WAIT and not (finals and not interim and time.time() > end + SETTLED - self.quiet):
                 await asyncio.sleep(0.05)
             if listening.done():
                 listening.result()  # a broken line raises here, and the batch way takes over
@@ -242,7 +327,8 @@ def _rest_after(key, model, error):
 
 def _tts(client, model, parts, voice):
     """One request for the whole reply: each (tone, line) is its own part with its own style (first audio ~0.5 s, no gaps between tones)."""
-    contents = [{"role": "user", "parts": [{"text": line} | ({"speech_metadata": {"style": style}} if style else {}) for style, line in parts]}]
+    contents = [{"role": "user", "parts": [{"text": line, "speech_metadata": {"style": f"{style}; {ACCENT}" if style else ACCENT}}
+                                           for style, line in parts]}]
     config = types.GenerateContentConfig(response_modalities=["AUDIO"],
                                          speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(voice=voice)))
     for chunk in client.models.generate_content_stream(model=model, contents=contents, config=config):
@@ -301,31 +387,122 @@ def _audio(parts, voice):
     raise RuntimeError("no Gemini key could speak this line")
 
 
-def say(text, gender, stopped, started=lambda: None):
-    """Speak a reply in Stonic AI's voice while the audio streams in; stopped() cuts it off at once.
+def _gap(audio, at, queued):
+    """Where a voice that was silenced at `at` goes on: at the quietest moment of the last second that was heard, so that no word starts in
+    its middle. queued: seconds of audio the speaker had taken but not yet played."""
+    step, end = OUT_RATE // 20 * 2, max(0, at - round(queued * OUT_RATE) * 2)
+    return min(range(end - step, max(0, end - OUT_RATE * 2) - 1, -step), key=lambda i: _rms(audio[i:i + step]), default=0)
+
+
+def _unsaid(text, heard):
+    """The words of a line after this share (0-1) of its sound, from the start of the word that was cut."""
+    words = plain(text)
+    return words[words.rfind(" ", 0, round(len(words) * heard)) + 1:] if heard < 1 else ""
+
+
+def say(text, gender, stopped, started=lambda: None, held=lambda: False, cut=lambda rest: None):
+    """Speak a reply in Stonic AI's voice while the audio streams in. stopped() cuts it off at once, and cut(rest) gets the words the user
+    didn't hear. While held() it is silent; then it goes on from where it was. started() is called at its first sound, and when it goes on.
     Returns the model that spoke. Raises if not a word could be said, so the caller can use another voice."""
-    model, parts = None, directions(text)
+    parts = directions(text)
     if not parts:
         return None
-    with sd.RawOutputStream(samplerate=OUT_RATE, channels=1, dtype="int16") as out:
+    chunks, left = queue.Queue(), threading.Event()
+
+    def fetch():  # apart from the playing, so the sound goes on coming in while the voice is held
         try:
-            for pcm, model_now in _audio(parts, VOICE[gender]):
-                for at in range(0, len(pcm), FRAME):
-                    if stopped():
-                        out.abort()  # leaving the block would wait until the queued audio has played
+            for item in _audio(parts, VOICE[gender]):
+                if left.is_set():
+                    return
+                chunks.put(item)
+            chunks.put(None)
+        except Exception as e:
+            chunks.put(e)
+
+    threading.Thread(target=fetch, daemon=True).start()
+    model, coming, audio, at, whole, silent = None, None, bytearray(), 0, False, False
+    with sd.RawOutputStream(samplerate=OUT_RATE, channels=1, dtype="int16", device=SPEAKER) as out:
+        try:
+            while not whole or at < len(audio):
+                over = stopped()
+                if not whole and (len(audio) - at < FRAME or over or not chunks.empty()):
+                    try:
+                        item = chunks.get(timeout=0 if over else 0.05)
+                        if isinstance(item, Exception):
+                            raise item
+                        if whole := item is None:
+                            continue
+                        coming = item[1]
+                        audio += item[0]
+                        continue
+                    except queue.Empty:
+                        if not over and len(audio) - at < FRAME:
+                            continue
+                if over or held():
+                    if at and not silent:
+                        out.abort()  # else what the speaker has taken already would still play
+                        echo.stopped()
                         core.emit("level", value=0)
-                        return model_now
-                    if model is None:
-                        started()
-                    model = model_now
-                    out.write(pcm[at:at + FRAME])
-                    core.emit("level", value=round(min(_rms(pcm[at:at + FRAME]) / 5000, 1), 2))
+                        at, silent = _gap(audio, at, out.latency), True
+                    if over:
+                        if model:
+                            cut(_unsaid(text, at / (len(audio) if whole else max(len(audio), len(plain(text)) * SAID))))
+                        return model
+                    time.sleep(0.05)
+                    continue
+                if silent:
+                    out.start()
+                if silent or model is None:
+                    started()
+                model, silent, pcm = coming, False, bytes(audio[at:at + FRAME])
+                at += len(pcm)
+                echo.played(pcm)  # before the write: once written it may already be playing
+                out.write(pcm)
+                core.emit("level", value=round(min(_rms(pcm) / 5000, 1), 2))
         except Exception:
             if model is None:
                 raise
             core.log("err", "Awaaz beech mein ruk gayi")
+        finally:
+            left.set()
     core.emit("level", value=0)
     return model
+
+
+def echo_test(seconds=3):
+    """Settings > Echo > Test: a soft hiss from the speaker for `seconds` while the mic listens. Says how loud it came into the mic over the
+    room's own sound, and how much echo cancellation took out of it (dB). Nothing goes to the cloud."""
+    if echo.EchoCanceller is None:
+        return {"text": f"Echo cancellation ka package nahi chala: {echo.MISSING}"}
+    t = np.arange(int(seconds * OUT_RATE)) / OUT_RATE
+    noise = np.random.default_rng().standard_normal(len(t)) * 1500 * (0.6 + 0.4 * np.sin(2 * np.pi * 3 * t))  # every pitch, so it can learn them all
+    hiss = noise.clip(-32767, 32767).astype(np.int16).tobytes()
+    blocks, line, canceller = [], echo.Timeline(), echo.EchoCanceller(RATE)  # its own: hands-free may be listening at the same time
+    with sd.RawInputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=RATE // 10, device=MIC,
+                           callback=lambda data, *_: blocks.append((bytes(data), time.monotonic()))):
+        with sd.RawOutputStream(samplerate=OUT_RATE, channels=1, dtype="int16", device=SPEAKER) as out:
+            time.sleep(0.6)  # the room's own sound first
+            start = time.monotonic()
+            for at in range(0, len(hiss), FRAME):
+                line.played(hiss[at:at + FRAME], OUT_RATE)
+                echo.played(hiss[at:at + FRAME])  # hands-free, if it is listening, takes it out too
+                out.write(hiss[at:at + FRAME])
+        time.sleep(0.3)  # the last of the echo
+    cleaned = [echo.clean(b, at, canceller, line) for b, at in blocks]  # in order: it learns the room as it goes
+    late = [i for i, (_, at) in enumerate(blocks) if start + seconds / 2 < at <= start + seconds]  # by then it has learned
+    level = lambda pcms: 20 * math.log10(max(_rms(b"".join(pcms)), 1))
+    room = level([b for b, at in blocks if at < start])
+    heard = level([blocks[i][0] for i in late]) - room
+    removed = heard + room - level([cleaned[i] for i in late])
+    if heard < 6:
+        text = "Mic ne speaker ki awaaz nahi suni (headset jaisa): yahan echo ka masla nahi."
+    else:
+        text = (f"Mic ne speaker ki awaaz suni (kamre se {heard:.0f} dB oonchi); echo cancellation ne {removed:.0f} dB kam ki."
+                + (" Theek hai." if removed >= 20 else " Yeh kam hai: speaker ki awaaz halki karein ya mic speaker se door rakhein.")
+                + ("" if core.settings["echo"] else " Echo cancellation abhi band hai, is liye JARVIS ko apni awaaz sunai degi."))
+    echo.last_test = {"heard": round(heard, 1), "removed": round(removed, 1), "text": text, "at": time.strftime("%H:%M")}
+    core.log("sys", f"Echo test · {echo.device('In')} / {echo.device('Out')} · {text}")
+    return echo.last_test
 
 
 def speak(text, voice):

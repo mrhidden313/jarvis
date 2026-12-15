@@ -2,6 +2,8 @@ google-genai
 google-antigravity==0.1.24
 edge-tts
 sounddevice
+pywebrtc-audio==0.2.0
+onnxruntime==1.32.0
 pywebview
 pillow
 playwright
@@ -9,3 +11,4 @@ ollama
 pypdf
 openpyxl
 yt-dlp
+comtypes==1.5.0

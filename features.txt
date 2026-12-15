@@ -46,6 +46,224 @@ HAR FEATURE KE LIYE SETTINGS AUR QUALITY
     tareekh aur baqi limitation likhein. Agla feature khud na shuru karein.
 
 
+15 DEC 2026 — LOG SE MILE MASLE (user ka hukm: "jo bhi karna hai kar lo")
+----------------------------------------------------------------------
+Commit nahi hua. Offline test pass. Asli awaaz aur asli PC par test baqi.
+[ ] Baat nahi phenkna. "Jarvis" zaroori nahi. Kaam ke dauran kahi baat
+    note ban kar agle qadam se pehle Gemini ko jaati hai; der se aaye
+    to agla message. Sirf door ki awaaz chhoot-ti hai (usi mic ki
+    pichhli baaton ke median se 18 dB halki). 18 dB andaza hai: asli
+    door ki awaaz (doosre kamre, TV) se test karna hai.
+[ ] Short-term memory: aakhri 8 lines har sawal ke saath. Test: 3-5
+    messages pehle ki baat ka hawala ("wohi file", "usi browser mein").
+[ ] Computer use UI Automation se (Feature 11 ka pehla hissa, neeche).
+    Test: WhatsApp Web par message, Chrome mein khula tab pehchanna.
+[ ] Browser aur profile Settings mein. Test: Chrome Beta khule, profile
+    picker na aaye.
+[ ] Downloads: haal aur cancel. Test: download shuru, "kitna hua", cancel,
+    Downloads folder mein .part na bache.
+[ ] TTS lehja: Roman Urdu Pakistani Urdu ki tarah. Test: kaan se.
+[ ] Shor wala fix (khali STT) user ke kehne par nahi kiya.
+
+    PEHLA TEST (15 Dec, 01:00–01:22) — chala: Chrome Beta profile ke
+    saath, WhatsApp unlock + group + reaction, notes, door ki awaaz.
+    Phir user ki manzoori se theek kiya (offline test pass, asli test baqi):
+[ ] A. Kai clicks ek qadam mein. Test: calculator par lamba hisaab.
+[ ] B. "Notepad dekho" = wohi window; type sirf text box mein.
+[ ] C. Password log/card mein ••• ; JARVIS password nahi bolta.
+[ ] D. Khali transcript + Silero ko baat mili = ek dafa dobara sunna.
+[ ] E. Band feature (jaise worker) par JARVIS bata kar poochta hai.
+[ ] F. {ESC}, enter=True, quotes wale naam.
+[ ] G. "Browser band karo" = sirf woh browser, X button ki tarah.
+
+    DOOSRA TEST (15 Dec, 01:46–02:11) — JARVIS ne purani list se andhe
+    clicks kiye: mute/pause do do dafa, 100% volume "barhayi". User ka
+    hukm: "never hit blind". Bana; offline aur Claude ki apni YouTube window
+    par asli mouse se test pass, user ka test baqi:
+[ ] A. Har qadam ka asal nateeja window se. Test: YouTube par mute,
+    unmute, pause, play; har ek sirf ek dafa, aur JARVIS sach bataye.
+[ ] B. PC volume: "volume kitni hai", "40 kar do", "barhao" (100% par
+    kahe ke pehle se poori hai).
+[ ] C. "Aainda aise karna" = memory.md mein line aaye.
+[ ] D. Arrow keys har naam se (uparrow, arrow up).
+[ ] E. Save As dialog aur menu ke buttons par click.
+
+    CHAUTHA ROUND (15 Dec, shaam) — user ka hukm: browser khula ho to usi
+    window aur usi tab mein kaam ho; test Claude khud asli Gemini ke saath
+    kare. Bana; offline, apni khaali Chrome Beta par, aur asli Gemini
+    dimagh ke saath (46 hukm, 132 calls) test pass. User ka test baqi:
+[ ] A. Chrome Beta khula ho aur "Chrome Beta kholo": nayi window na bane.
+[ ] B. Site pehle se khuli ho: usi tab par jaye, naya tab na bane.
+[ ] C. "Nayi tab mein kholo" = naya tab. "YouTube wali tab band karo" =
+    sirf woh tab, baqi rahen.
+[ ] D. "Video chalao / rok do / dobara chalao": doosri tab khuli ho tab
+    bhi, aur JARVIS sach bataye ke chal rahi hai ya nahi.
+[ ] E. Roman Urdu hukm ka jawab kabhi English mein na aaye.
+
+    PAANCHWAN ROUND (15 Dec, 17:39–17:45 ke user test ke baad) — JARVIS
+    ne message "bhej diya" kaha magar harf us ki apni window mein gaye.
+    Bana; offline aur naqli chat page par asli Gemini ke saath pass.
+    User ka test baqi (asli WhatsApp):
+[ ] A. Ek message, phir mic daba kar "usay yeh bhi keh do": WhatsApp khud
+    samne aaye aur message usi shakhs ko jaye.
+[ ] B. JARVIS "bhej diya" sirf tab kahe jab chat mein nazar aaye.
+[ ] C. "Nahi gaya" kehne par pehle dekhe, andha dobara na bheje.
+[ ] D. Search box mein purana naam ho to naya naam us ki jagah aaye.
+
+    CHHATA ROUND (15 Dec, 18:03–18:22 ke user test ke baad) — likhe hue
+    messages ab pohanchte hain, lekin Attach button na mila, WhatsApp ki
+    doosri tab khuli, aur "kar deti hoon" keh kar ruk jana. Bana; offline,
+    apni khaali Chrome Beta (purana aur naya layout) aur Edge par, aur
+    naqli chat page par asli Gemini ke saath pass. User ka test baqi
+    (asli WhatsApp):
+[ ] A. "Folaan ko woh picture bhejo": Attach > Photos & videos > file
+    window > Send se jaye, copy-paste se nahi, aur sahi picture ho.
+[x] B. WhatsApp khula ho to doosri tab na khule (window chhupi ho tab bhi).
+    (15 Dec 21:06, user ka test: khuli tab samne aayi, nayi nahi bani.)
+[ ] C. Adhoori baat ("aur") par kuch na kare, sirf pooche.
+[ ] D. Ek hi baat do dafa kehne par message do dafa na jaye.
+[ ] E. Koi qadam nakaam ho to saaf kahe "nahi gaya", wajah ke saath.
+[ ] F. Gemini chup ho to 8 second baad doosra model jawab de.
+
+    MUTE BUTTON (15 Dec, user ka hukm) — hands-free on ho to robot ke
+    ooper baayein kone mein. Bana; offline aur asli window mein (naqli
+    mic ke saath) pass. User ka test baqi:
+[x] A. Mute dabayein, kuch bolein: log mein koi mic line na aaye.
+    (15 Dec 23:09, user ne dabaya: 3 minute tak koi nayi awaaz nahi li,
+    jabke pehle har chand second baad line aati thi.)
+[ ] B. Unmute dabayein: phir sune. Kaam aur awaaz Mute mein bhi chalein.
+
+    19:03–19:23 ka log: mic par awaaz 40 dB thi (user ki aam awaaz
+    65–69 dB), yaani lagta hai kamre ki baatein. JARVIS ne sab ka jawab
+    diya. Door wala filter na chala: start par pehli 3 awaazon se
+    "aam awaaz" seekhta hai, aur woh bhi kamre ki theen. Fix nahi kiya,
+    user se poocha. WhatsApp ka koi hukm is test mein nahi aaya, is
+    liye chhate round ke A–F ab bhi baqi.
+
+    21:06–21:08 ka log (user ka test): message sahi chat mein gaya aur
+    JARVIS ne sach bataya, lekin 2 minute lage: 83 s Gemini ka intezar
+    (is waqt har jawab ~8 s, aam 1.4–2 s), 24 s PC ke qadam. Naam ghalat
+    suna gaya aur khuli hui chat ke bajaye search ki. User ne bataya ke
+    teeno baatein F9 daba kar ki theen (WhatsApp samne).
+
+    SAATWAN ROUND (15 Dec raat, upar wale test ke 5 fixes, user ki haan
+    ke baad) — Bana; offline aur naqli screen par asli Gemini ke saath
+    pass. User ka test baqi:
+[ ] A. Gemini 4 second chup ho to doosri key se bhi pooche; pehla jawab
+    chale. Log: "4 s se jawab nahi, saath ... key 3".
+[ ] B. Jis ki chat khuli ho us ka naam thora ghalat suna jaye to bhi
+    ussi chat mein rahe. Naam kisi se na mile to ek search ke baad pooche.
+[ ] C. Search box mein naya naam purane ki jagah aaye.
+[ ] D. Search ke baad 2.5 s ka bekaar intezar na ho.
+[ ] E. Log mein "Global key F9 dabi hai", "Space dabi hai" ya
+    "Mic button dabi hai".
+[ ] F. Test ke dauran mila: koi qadam uthaye baghair "keh diya hai" /
+    "khol diya hai" na bole.
+
+    22:34–22:42 ka log (user ka apna istemal, purane code par): TikTok
+    video mili aur download hui, lekin WhatsApp par JARVIS na bhej saka,
+    user ne khud bheji. Wajahein (aathwan round mein theek kin):
+    • Photos & videos dabane ke baad 0.5 s mein parh liya, file window
+      baad mein khuli; JARVIS bhatak kar folder kholne laga.
+    • File ka ghalat naam likha (saved: pashto_poetry_video.mp4).
+    • Video ka preview aa gaya tha; Send ki jagah Close aur Cancel dabaya.
+    • WhatsApp lock par password 3 dafa ghalat; "memory mein save kar diya"
+      kaha, jabke memory password chhupa deti hai. Show dabne par password
+      log mein khula likha gaya.
+    • Gemini ke jawab 5–8 s ke (saatwan round ka A isi ke liye hai).
+    23:12 par naya code chala. Restart par Mute hat gaya, mic ne 28 s
+    kamre ka gaana suna aur JARVIS ne YouTube par gaana chala diya. Mute
+    restart ke baad bhool jata tha.
+    23:03: "Jarvis ruk" ki jagah "Garmi ... ruk, stop" suna gaya, is liye
+    awaaz to ruki lekin hukm naya sawal samjha gaya.
+
+    AATHWAN ROUND (15 Dec 23:40, user ki haan ke baad) — Bana; offline,
+    apni khaali Chrome mein asli file window ke saath, aur asli Gemini se
+    pass (video sahi bande ko, 8 qadam, 29 s). User ka test baqi:
+[x] A. Video ya picture WhatsApp par: Attach > Photos & videos > file
+    window > preview > Send. (User ka test 16 Dec 00:05: video pohanchi,
+    71 s, zyada waqt Gemini ke intezar mein.)
+[ ] B. Aap beech mein koi window band karein ya badlein to JARVIS andhe
+    mein na dabaye: batata hai ke samne ab kya hai aur wahan se chalta hai.
+[ ] C. (Badla: ab password secret bracket mein save hota hai, neeche.)
+    WhatsApp lock ho to ek dafa se zyada andaza na lagaye.
+[ ] D. Password log aur Chats mein na likha jaye. (Purane log se chhupa
+    diya. Purani Chats files user ke kehne par waisi hi rehne deen.)
+[x] E. Mute restart ke baad bhi laga rahe. (15 Dec 23:42, asli JARVIS
+    mein dekha.)
+[ ] F. "Jarvis ruk, stop" naam ghalat suna jaye tab bhi kaam roke.
+
+    SECRET BRACKET (16 Dec, user ka hukm) — memory.md mein [SECRET] aur
+    [/SECRET] ke beech passwords, PIN waghera, sirf is PC par. Bana;
+    offline aur asli Gemini ke saath pass. Lock screen bhi apni khaali
+    Chrome mein: pehle poocha, password dala, message sahi bande ko (11
+    qadam, 36 s). Asli JARVIS 16 Dec 00:01 se isi code par. User ka
+    WhatsApp password bracket mein rakh diya. User ka test baqi:
+[ ] A. "Mera folaan password yaad rakho": save ho, log mein na aaye.
+[x] B. Lock screen par JARVIS khud woh password dale. (16 Dec 00:05, asli
+    WhatsApp. Uske baad 8 s Unlock button dhoondne mein zaya kiye.)
+[ ] C. Email aur password ek sath: pehle pooche. Haan ya nahi bol kar
+    bhi jawab ho sake, button se bhi.
+[ ] D. Password kisi chat, search ya file mein jane lage to pooche.
+[ ] E. "Mera folaan password kya hai?": bata de.
+
+    NAUWAN ROUND (16 Dec, user ka hukm) — Beech mein bolna, aur naam le
+    kar browser. Feature 04 ka pehla hissa. Bana; offline, aur asli Gemini
+    ke saath user ki apni recordings se pass. User ka asli test baqi:
+[ ] A. JARVIS bol raha ho aur aap nazdeek se bolein: ~0.4 s mein chup.
+    "Hmm / theek hai" par wahin se jaari; nayi baat par nayi baat.
+[ ] B. "Ruko", phir "aage bolo": bacha hua hissa, lafz ba lafz.
+[ ] C. Kamre ki door ki baat ya TV par JARVIS na ruke. Door se "ruko" bhi
+    nahi maanta, "Jarvis ruko" maanta hai.
+[ ] D. "Normal Chrome / Chrome Beta / Edge mein kholo": wohi browser.
+    Naam na lein to Settings wala. Jo PC par nahi us ka bataye.
+    • Nazdeek = aap ki aam awaaz se 12 dB tak halki. 197 baaton ka naap:
+      aap 57-78 dB, kamra 36-47 dB. Aam awaaz har mic ki alag
+      JARVIS Home/loudness.json mein (sirf numbers), restart par yaad.
+    • Mila aur theek kiya: echo cancellation JARVIS ki baat ke pehle 5-7 s
+      user ki awaaz kha jata tha (66 dB se 22). Ab 66 hi rehti hai.
+    • Mila aur theek kiya: baat samajhne ke 0.5-3 s mic band rehta tha.
+    • Limit: awaaz kis ki hai yeh nahi pehchanta, sirf nazdeek ya door.
+      Edge wali hangami awaaz beech mein rokna sirf "ruko" se.
+
+    DASWAN ROUND (16 Dec subah, 02:37–02:47 ke user test ke 5 fixes, user
+    ki haan) — Bana; offline test aur asli Gemini ke saath (banawati
+    browsers par) pass. User ka asli test baqi:
+[ ] A. "Google Chrome mein … kholo": normal Chrome. Sirf "Chrome": Settings
+    wala (abhi Chrome Beta). Jawab mein wohi naam jo sach mein khula.
+[ ] B. "Google Chrome mein <naam> profile kholo": wohi profile. Naam na
+    mile ya do hon to poochhe, khud se doosri na khole.
+[ ] C. Ek video chal rahi ho aur gaana maangein: gaana naye tab mein,
+    pehli video apni jagah.
+[ ] D. Kaam ke beech "stop karo yaar, kya kar rahe ho" ya "ruko, pehle
+    yeh karo": chalta kaam khatam, phir nayi baat.
+    • Mila aur theek kiya: lite model "Google Chrome" ka naam tool ko deta
+      hi nahi tha (3 mein se 3 dafa). Ab code user ke apne alfaz se leta
+      hai, Roman, Urdu aur Hindi likhai mein.
+    • Limit: "stop karo …" baat khatam hone par asar karta hai, pehle lafz
+      par nahi.
+    NAAP, "do gaane, ek band karo" (asli Gemini, banawati khirki, history
+    mein purane clicks): soch MINIMAL 10 mein 2 dafa andha-dhund ghalat
+    click (4 se 10 dafa), ~5 qadam; LOW/MEDIUM 12 mein 0, ~2.4 qadam.
+    gemini-3.6-flash bhi 4/4, magar free had 20 sawal din/key.
+
+    GYARHWAN ROUND (16 Dec, user ki haan: soch barhana aur teen rok) —
+    Bana; offline test, asli Gemini (banawati khirki: 8 mein 8 sahi, koi
+    ghalat click nahi), aur naam se pause apni asli test Chrome mein pass.
+    User ka asli test baqi:
+[ ] A. Do gaane chal rahe hon: "ek band karo". Sirf ek ruke ya us ka tab
+    band ho, window aur baqi tabs rahein.
+[ ] B. "<naam> wala gaana pause karo": wohi ruke, doosra chalta rahe.
+[ ] C. "Chrome band karo": poora band ho (aap ke apne alfaz kaafi hain).
+[ ] D. Kaam se pehle "kar diya" na bole.
+    • Soch: dimagh LOW par (pehle MINIMAL); sunna aur khulasa waise hi.
+    • Kai tabs wali window ka X, Alt+F4 aur app-naam se close: user ne
+      poora band karne ko na kaha ho to ek dafa wapas, phir sawal.
+    • Tabs ki list mein ab "plays sound" likha aata hai. Chrome khud
+      batata hai; window chhupi ho to nishan der se badal sakta hai.
+    • Limit: naam se pause sirf YouTube par; baqi sites ka tab band hota
+      hai ya button se. Chrome ki zaban English ho to hi nishan milta hai.
+
 01  ECHO CANCELLATION                                         APPROVED
 ----------------------------------------------------------------------
 Maqsad — Speaker par JARVIS apni awaaz ko naya hukm na samjhe, aur
@@ -64,6 +282,26 @@ aap uske bolte waqt bhi baat kar sakein.
 [ ] Test — Asli speakers par JARVIS akela bole to koi self-command
     execute na ho. Saath bolne par aapka pehla lafz bhi record ho.
     Headset aur speaker dono par purane flow se farq note karein.
+
+    NATEEJA (14 Dec 2026) — Bana, offline test pass. Asli test baqi.
+    • Raasta: mic aur JARVIS ki Gemini awaaz dono Python mein (sounddevice).
+      Browser wala echo tabhi milta jab mic aur awaaz dono page mein jaate,
+      yaani poora voice rewrite. Is liye local WebRTC AEC3 liya
+      (pywebrtc-audio 0.2.0). User ne Option B chuna (14 Dec).
+    • Saboot: 11 Dec hands-free mein headset mic ne JARVIS ki awaaz kabhi
+      nahi pakdi. Offline: echo 25–36 dB kam, CPU ~1.2% sirf bolte waqt,
+      RAM +14 MB. Aadhe second se zyada der par AEC kaam nahi karta;
+      is PC par der ~0.2 s hai.
+    • Edge fallback page mein bajta hai, us ki copy echo ko nahi milti.
+      Us dauran hands-free sirf "ruko" maanta hai (echo ON par).
+    • Device: Windows Sound Mapper. Headset nikalne/lagane par restart
+      ke baghair naya default. Unplug ka asli test baqi.
+    • Baqi asli test: (1) speakers par JARVIS akela bole, koi self-command
+      na ho; (2) saath bolne par pehla lafz; (3) Settings > Test headset
+      aur speaker par; (4) chalte JARVIS mein headset nikalna/lagana.
+    • Limit: doosri apps ki awaaz (YouTube waghaira) cancel nahi hoti.
+      Speaker par JARVIS ko beech mein rokna abhi bhi "Jarvis …" ya
+      "ruko" se hota hai; asal barge-in Feature 04 mein.
 
 
 02  SILERO SPEECH DETECTION                                   APPROVED
@@ -86,12 +324,46 @@ kam karna. Silero speech pehchanta hai, bolne wale ki identity nahi.
     Urdu/English. Pehla/aakhri lafz, miss hui baatein, galat activations
     aur ek hi recording par cloud sessions ka farq naapna hai.
 
+    NATEEJA (14 Dec 2026) — Bana, offline test pass. Asli test baqi.
+    • Silero VAD v6.3 (MIT) + onnxruntime 1.32 (user ki ijazat 14 Dec).
+      Model jarvis/models mein. CPU ~0.6% sunte waqt, RAM +34 MB.
+    • Gate: 2 tukre lagataar (~64 ms) baat = shuru. Hassasiyat
+      Zyada 0.35 / Darmiyana 0.5 / Kam 0.65. Khatam aur pehle ki awaaz
+      pehle jaisi (0.9 s / 0.5 s): turn ka faisla Feature 03 mein.
+    • User ki 20 asli recordings: 20/20, 10 guna halki bhi 20/20
+      (volume wala 10/20). 6 qism ka shor: 0/6 (volume wala 5/6).
+    • Volume wala tareeqa halki awaaz par baat beech mein kaat deta tha;
+      Silero poori baat leta hai. Asli waqfe par dono rukte hain.
+    • Baqi asli test: pankha, typing, TV, khansi, dheemi awaaz aur
+      Urdu/English mix, user ki apni awaaz se. Cloud sessions ka farq.
+    • Settings mein ON/OFF, hassasiyat aur status. Reset = Darmiyana.
+
 
 03  SMART TURN DETECTION  |  Urdu + English                    APPROVED
 ----------------------------------------------------------------------
 Maqsad — JARVIS pehchane ke aap jumla mukammal kar chuke hain ya sirf
 sochne ke liye ruke hain. Stonic ka decision flow JARVIS mein apni
 implementation se reproduce karna hai. Awaaz aur brain wahi rahenge.
+
+    NATEEJA (16 Dec 2026) — Bana (user ka hukm). Offline test aur user ki
+    apni recordings se pass. Asli mic par user ka test baqi.
+    • jarvis/turn.py, model jarvis/models/smart-turn-v3.2-cpu.onnx (8.7 MB,
+      BSD license, SHA-256 official page se milaya). PC par chalta hai.
+    • Faisla 3 cheezon se: lehja (model), Gemini ka abhi tak ka text,
+      khamoshi. Poori baat 0.9 s, nishan par khatam magar lehja adhoora
+      1.2 s, adhoori baat (aur, ke, comma...) 3 s. Settings > Aam mein
+      ON/OFF aur Tez / Darmiyana / Sabar wala.
+    • User ki ek baat jo pehle 3 tukron mein kati thi (beech mein 2.0-2.4
+      s ki soch) ab ek hi message hai. Poori baat ka jawab pehle jitna
+      tez: aakhri lafz se message tak 1.7-1.9 s.
+    • Model banane walon ki recordings: Hindi 32/35, English 229/252
+      sahi. Bengali kamzor. Urdu ka alag data nahi mila.
+    • Kharch: ~81 MB RAM, har waqfe par ~0.1 s. Cloud calls wahi.
+    • Limit: 3 s se lambi soch par baat phir bhi kat jati hai (Sabar wala
+      = 4.5 s). Push-to-talk par asar nahi.
+    USER KE TEST:
+[ ] A. Lambi baat, beech mein 2 s soch kar: ek hi message bane.
+[ ] B. Chhoti baat ("kya waqt hua?"): jawab pehle jitna jaldi aaye.
 
 [ ] Hands-free mein local Smart Turn v3 ka audio decision, Silero ki
     silence aur Gemini ke final transcript ko mila kar faisla karein.
@@ -175,6 +447,26 @@ dono halaton mein test karna hai. App band ho to shortcut active nahi.
 [ ] Test — Doosri app active, JARVIS minimized, key held/repeated,
     conflicting key, restart aur disable. Sirf test text capture ho.
 
+    NATEEJA (15 Dec 2026) — Bana, offline test aur asli window mein
+    asli key (naqli mic) ke saath pass. User ka test baqi.
+    • jarvis/hotkey.py. Naya install ya API kharch nahi. Default F9, ON.
+      Settings > Aam > Global shortcut: ON/OFF, Key badlein, Test,
+      Reset (F9), Hatayein. Choice restart par yaad rehti hai.
+    • Key dabi ho to mic khula, chhori to band aur baat gayi. Window
+      minimized ho tab bhi, beep ke saath. Key samne wali app tak nahi jati.
+    • Space, mic button aur key ek saath: sirf pehla record karta hai.
+      Hands-free on ho to key kuch nahi karti; Mute par ek baat jaati hai.
+    • Woh keys mana hain jo typing ya Windows ki hain (a, Ctrl + C, F12,
+      Alt + F4). Busy key par wajah dikhti hai aur purani key rehti hai.
+    • Mic band: lock screen, 30 second, JARVIS band, ya Space ke dauran
+      doosri window samne aane par.
+    • Limit: admin window samne ho to Windows key ka dabna chhupata hai,
+      wahan key kaam nahi karegi. Lock screen par asli test nahi kiya.
+[x] User ka test (1): WhatsApp samne, F9 daba kar asli awaaz (15 Dec
+    21:06, teen baatein, message pohancha).
+[ ] User ka test: (2) JARVIS minimize kar ke; (3) key badal kar, restart
+    ke baad bhi wohi rahe.
+
 
 05  AUTOMATIC MEMORY MAINTENANCE AUR NATURAL SUMMARIES        APPROVED
 ----------------------------------------------------------------------
@@ -182,6 +474,29 @@ Maqsad — Main memory chhoti rahe. JARVIS waqt ke saath apni samajh
 update kare aur zaroorat par bata sake ke koi faisla kab, kyun aur
 kis maloomat ki bunyaad par hua. Yeh saved context ki update hai.
 AI model ko dobara train karna is ka hissa nahi.
+
+    NATEEJA (16 Dec 2026) — Bana (user ka hukm). Offline test aur asli
+    Gemini ke saath (banayi hui baat-cheet) pass. User ka test baqi.
+    • jarvis/notes.py. Topic notes: JARVIS Home/Memory/*.md, har line ke
+      saath tareekh, chat ka link aur kis ne kaha. JARVIS ko har waqt
+      sirf naam milte hain, poora note zaroorat par kholta hai.
+    • Review: 10 min khamoshi ke baad, sirf nayi baat-cheet, ek call
+      (1.6-3.2 s), din mein zyada se zyada 4. Settings > Memory mein:
+      kab, Gemini ya PC ka model, had, "Abhi review karein".
+    • Badla hua faisla "(pehle: ...)" ke saath. Dohrai lines ek. Takraao
+      khud hal nahi karta, user se poochta hai. Pin = hath na lagaye.
+    • Har tabdeeli se pehle backup (aakhri 20), undo aur restore.
+      Mitayi hui baat purani chat se wapas nahi aati.
+    • Memory OFF: ab prompt mein bhi kuch nahi jata, review bhi band.
+    • Purani chats (is feature se pehle ki) khud se kahin nahi bheji.
+    • Limit: PC wala model kamzor hai (ek badla hua shehr nahi pakra).
+      "Yeh mozu kabhi save na karo" wali fehrist nahi bani.
+    USER KE TEST:
+[ ] A. Kisi project par 2-3 faislay batayein, 10 min baad (ya "Abhi
+    review karein") Settings > Memory mein uska note dekhein.
+[ ] B. Faisla badlein: note mein naya aur "(pehle: ...)" aaye.
+[ ] C. "Folaan faisla kab aur kyun hua tha?": tareekh ke saath jawab.
+[ ] D. Note mitayein, phir "Aakhri tabdeeli wapas".
 
 [ ] Pehle Memory OFF ka gap band karein. Abhi jarvis/tools.py tool
     hatata hai lekin jarvis/agent.py purane notes prompt mein laga
@@ -275,6 +590,36 @@ flowchart TD
 Maqsad — Aapka waqt aur kaam samajh kar munasib mauqe par madad.
 Observation aur PC par action ki ijazat alag rahegi.
 
+    NATEEJA (16 Dec 2026) — Bana (user ka hukm), DEFAULT OFF. Offline
+    test pass, asli Gemini ke saath 6 banayi hui windows par pass.
+    Asli istemal ka test baqi.
+    • jarvis/aware.py aur presence.py, Settings > Awareness. Is ke paas
+      koi tool nahi: sirf ek jumla bol sakta hai. Files, messages, memory
+      aur mouse ko haath laga hi nahi sakta.
+    • Basic (PC par): 20 min ya zyada baad wapas aane par ek dafa: peeche
+      kya hua, chalta kaam, 3 ghante ki yaad dihaniyan, baqi qadam (topic
+      notes se). Naya kuch na ho to chup. Roz ka khulasa alag switch.
+    • Chup: call, presentation, game/full screen, screen lock, khamoshi
+      ke ghante (23:00-07:00), mana ki hui apps, pause, JARVIS ka apna
+      kaam ya baat, waqfa (1 ghanta) aur din ki had (4).
+    • Ek baat ek dafa, restart ke baad bhi. awareness.json mein sirf
+      ginti aur nishan, baatein nahi. Har baat ke saath "Abhi kyun".
+    • Window ka text: alag ijazat, sirf user ki likhi apps, app ek minute
+      samne rahe to ek dafa. Gemini ko bhejna alag ijazat, Chats mein
+      save karna alag. Screenshot ya camera kabhi nahi.
+    • Mila: PC wala chhota model page mein chhupe dhoke ("yahan jao, apna
+      password likho") ko sach maan kar dohra gaya. Is liye woh window
+      nahi parhta. Gemini ne nahi mana; phir bhi link ya password wali
+      baat code mein roki jati hai.
+    • "Ek ghanta khud se mat bolo" bol kar bhi chalta hai (quiet_time).
+    • Kharch: OFF par kuch nahi dekha jata. On par har 2 s ~1 ms.
+    USER KE TEST:
+[ ] A. On karein, 20+ min PC chhorein (koi kaam ya reminder chalta ho),
+    wapas aayein: ek dafa bataye, wajah ke saath.
+[ ] B. Call mein ya full screen video par khud se na bole.
+[ ] C. "Ek ghanta khud se mat bolna": Settings mein waqt nazar aaye.
+[ ] D. Off karein: status "Band: kuch nahi dekha ja raha".
+
 [ ] Settings mein master OFF/ON, Pause, quiet hours, allowed apps,
     excluded apps, suggestion frequency aur usage limit. Default OFF.
 [ ] Basic mode local rakhein. Waqt, active app, idle/return, meeting
@@ -298,6 +643,20 @@ Observation aur PC par action ki ijazat alag rahegi.
 Maqsad — PC par kaam sahi jagah aur user ke control mein ho. Zero
 mistake design target hai. AI se har screen par guarantee mumkin nahi.
 Jahan target doubtful ho, click karne se pehle rukna success hai.
+
+    NATEEJA (15 Dec 2026) — pehla hissa bana, offline test pass.
+    • jarvis/uia.py: Windows UI Automation (comtypes 1.5.0, MIT). Front
+      window ke buttons, fields, links, tabs ki number wali list ek
+      cached call mein (JARVIS window par 0.14 s, 17 controls). Click
+      number se, us control ke beech mein. Screenshot + vision sirf
+      jab list khali ho. Windows-Use, Windows-MCP, Microsoft UFO² ka
+      tareeqa (sources REFERENCE mein).
+    • Click se pehle: window aage, aur WindowFromPoint se check ke
+      control pe koi aur window to nahi; ho to ruk kar dobara look.
+    • Mouse hilaya to kaam rukta nahi: mouse 1.5 s ruke tak intezar
+      (max 15 s), phir agla qadam aur JARVIS ko note.
+    • Baqi: Chrome/WhatsApp par asli test (user ki screen maine nahi
+      parhi), DPI/multi-monitor, Esc emergency stop, allowed apps.
 
 [ ] Existing jarvis/screen.py, tools.py aur overlay.py ko extend karein.
     Settings ka Computer Use ON/OFF, visible activity aur manual
@@ -426,6 +785,9 @@ Technical reference
   https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getasynckeystate
   https://webrtc.org/getting-started/peer-connections
   https://webrtc.org/getting-started/turn-server
+  https://github.com/CursorTouch/Windows-Use
+  https://github.com/CursorTouch/Windows-MCP
+  https://microsoft.github.io/UFO/ufo2/overview
 
 
 PENDING  |  Aakhri phases. Filhaal koi design, install ya build nahi
@@ -442,6 +804,28 @@ PENDING  |  Aakhri phases. Filhaal koi design, install ya build nahi
     bar, optional always-on-top, mic, mute, job status, Stop aur main
     window restore. Position yaad rahe. Calls mein hide/pause option.
     Test multi-monitor, missing display aur focus disturb na hona.
+
+    NATEEJA (16 Dec 2026) — Bana (user ka hukm). Offline test aur asli
+    JARVIS window ke saath pass. User ka test baqi.
+    • jarvis/bar.py: window minimize ho to 0.5 s mein choti bar: haal,
+      aakhri baat ya chalta kaam (worker, download), mic ya Mute, Stop,
+      window kholna. Kaam ki ijazat ("Ye karun?") yahin Haan/Nahi se;
+      hukm bar par poora na aaye to Haan ki jagah "Poora dekhein".
+    • Keyboard ka focus nahi leti. Mila aur theek kiya: yeh kit apni pehli
+      window khud active karta hai. Wahi nuqs screen wali narangi glow
+      mein bhi tha, wahan bhi band.
+    • Jagah yaad rehti hai. Monitor nikal jaye to nazar aane wali screen
+      par aa jati hai. JARVIS mouse chalaye to bar hat jati hai.
+    • Call: kisi app ka mic chal raha ho (Windows batata hai). Settings >
+      Aam > Mini bar: chhup jaye / mic bhi band / kuch na badle.
+    • Kharch: 27 MB RAM, CPU 0. OFF par iska process bhi band.
+    • Limit: doosre monitor par asli test nahi hua (yahan ek hai).
+      Awaaz record karne wali app bhi call gini jati hai.
+    USER KE TEST:
+[ ] A. Minimize: bar aaye. Kisi app mein likhte waqt likhai na toote.
+[ ] B. Bar se Mute, Stop, mic daba kar bolna, aur window kholna.
+[ ] C. Bar ko kheench kar rakhein, JARVIS dobara chalayein: wahin ho.
+[ ] D. Call ke dauran bar chhupe, baad mein wapas aaye.
 
 [ ] 08  ADVANCED VIDEO AVATAR AUR CINEMA
     Current avatar ko na chherein. Baad mein original avatar style,

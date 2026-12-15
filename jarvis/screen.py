@@ -14,6 +14,8 @@ KEYS = {"enter": 0x0D, "return": 0x0D, "tab": 0x09, "esc": 0x1B, "escape": 0x1B,
         "insert": 0x2D, "ctrl": 0x11, "control": 0x11, "alt": 0x12, "shift": 0x10, "win": 0x5B, "windows": 0x5B, "capslock": 0x14,
         "printscreen": 0x2C, "playpause": 0xB3, "nexttrack": 0xB0, "prevtrack": 0xB1, "volumeup": 0xAF, "volumedown": 0xAE, "mute": 0xAD,
         **{f"f{n}": 0x6F + n for n in range(1, 25)}}
+SPELLINGS = {"spacebar": "space", "pgup": "pageup", "pgdn": "pagedown", "pgdown": "pagedown", "ins": "insert", "volup": "volumeup",
+             "voldown": "volumedown", "volumemute": "mute", "mediaplaypause": "playpause", "super": "win", "meta": "win"}
 EXTENDED_KEYS = {0x2E, 0x26, 0x28, 0x25, 0x27, 0x24, 0x23, 0x21, 0x22, 0x2D, 0x5B, 0xB3, 0xB0, 0xB1, 0xAF, 0xAE, 0xAD, 0x2C}
 
 
@@ -97,6 +99,10 @@ def parse_keys(combo):
     """'ctrl+shift+s' -> virtual-key codes in press order. Raises ValueError for a name it doesn't know."""
     codes = []
     for name in re.split(r"\s*\+\s*", combo.strip().lower()):
+        name = name.strip("{}[]<>") or name  # "{ESC}", "[enter]": the model writes keys the way other tools spell them
+        if len(name) > 1:  # "uparrow", "Arrow Up", "page_down", "enter key"
+            name = re.sub(r"[\s_-]+|arrow|key$", "", name)
+            name = SPELLINGS.get(name, name)
         if name in KEYS:
             codes.append(KEYS[name])
         elif len(name) == 1:
@@ -127,6 +133,8 @@ class Overlay:
     """The glow and step card, drawn by overlay.py in its own process so a slow screen step can't freeze it.
     It hides by itself a while after the last step."""
 
+    aside = staticmethod(lambda working: None)  # told when the mouse work starts and ends: the mini bar makes way
+
     def __init__(self, idle=12):
         self._proc, self._idle, self._last, self._lock = None, idle, 0.0, threading.Lock()
         threading.Thread(target=self._watch, daemon=True).start()
@@ -143,6 +151,7 @@ class Overlay:
                 self._proc = None
 
     def show(self, step):
+        self.aside(True)
         self._last = time.time()
         self._write(f"show {step}")
 
@@ -153,6 +162,7 @@ class Overlay:
         if self._last:
             self._last = 0.0
             self._write("hide")
+            self.aside(False)
 
     def _watch(self):
         while True:

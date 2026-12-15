@@ -1,12 +1,12 @@
 """Checks for JARVIS. Offline: .venv/Scripts/python test_jarvis.py   With Gemini (brain and voice), Edge TTS, Ollama and Chrome: add --live"""
-import array, asyncio, contextlib, io, json, os, queue, re, shutil, sys, tempfile, threading, time, wave, zipfile
+import array, asyncio, contextlib, io, json, os, queue, re, shutil, subprocess, sys, tempfile, threading, time, wave, zipfile
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 os.environ["JARVIS_HOME"] = tempfile.mkdtemp(prefix="jarvis-test-")  # the test run's memory, reminders and chats stay out of the real JARVIS Home
 from google.genai import errors, types
-from jarvis import agent, core, reminders, screen, tools, voice
+from jarvis import agent, core, reminders, screen, sound, tools, uia, voice
 from jarvis.agent import Agent
 
 sys.stdout.reconfigure(encoding="utf-8")
@@ -14,7 +14,8 @@ core.LOG = Path(tempfile.gettempdir()) / "jarvis-test.log"  # keep test lines ou
 LIVE = "--live" in sys.argv
 core.attach(lambda js: (e := json.loads(js[len("onJarvis("):-1]))["event"] == "log" and LIVE and print(f"   {e['kind']:6} {e['msg']}"))
 approve, asked = [True], []
-core.confirm = lambda command: asked.append(command) or approve[0]  # stands in for the Haan/Nahi dialog
+real_confirm = core.confirm
+core.confirm = lambda command, voice=False: asked.append(command) or approve[0]  # stands in for the Haan/Nahi dialog
 core.settings["mode"] = "risky"
 live_keys, core.KEYS = core.KEYS, []  # isolate chat, voice and worker tests even on a configured PC
 core.settings["brain"] = "classic"
@@ -47,7 +48,17 @@ assert tools.run_command(command='Write-Output "a b"; 6*7') == "a b\n42" and not
 assert "said no" in tools.run_command(command="Remove-Item C:/nothing")
 assert "said no" in tools.open_item(target="C:/Windows/System32/calc.exe")
 assert "said no" in tools.write_file(file=str(note), content="x") and note.read_text() == "a\nb"  # overwriting asks first
+assert "said no" in tools.edit_file(file=str(note), old="b", new="c") and note.read_text() == "a\nb"  # editing asks too
 core.settings["mode"] = "none"
+code = note.with_name("code.py")
+code.write_bytes(b"def f():\r\n    return 1\r\n\r\nprint(f())\r\n")  # Windows line endings, as Notepad writes them
+assert "Edited" in tools.edit_file(file=str(code), old="def f():\n    return 1", new="def f():\n    return 2  # changed")
+assert code.read_bytes() == b"def f():\r\n    return 2  # changed\r\n\r\nprint(f())\r\n"  # only that part changed, endings kept
+code.write_bytes(b"x = 1\nx = 1\n")
+assert "2 times" in tools.edit_file(file=str(code), old="x = 1", new="x = 2") and code.read_bytes() == b"x = 1\nx = 1\n"
+assert "not in" in tools.edit_file(file=str(code), old="y = 1", new="y = 2")
+assert "does not exist" in tools.edit_file(file=str(code.with_name("none.py")), old="a", new="b")
+assert "edit_file" not in [f.__name__ for f in agent.Agent._engine_tools()]  # the engine has its own
 assert tools.run_command(command="Set-Variable x 5; $x") == "5"
 assert tools.run_command(command="Write-Output failed; exit 3") == "failed\n(exit code 3)"  # a failure says so, even with output
 tools.COMMAND_WAIT, start = 1, time.time()  # a program that keeps running (an app window) must not freeze JARVIS
@@ -58,6 +69,7 @@ assert "said no" in tools.run_command(command="Get-Date")
 core.settings["mode"], asked[:] = "risky", []
 
 # mic: a fake stream feeds levels; speech then ~0.9 s of quiet ends the recording by itself
+core.settings["vad"] = False  # these fake levels aren't a voice: the loudness check first, Silero below
 def fake_mic(levels):
     class Mic:
         def __init__(self, callback, **kwargs):
@@ -76,10 +88,150 @@ voice.sd.RawInputStream = fake_mic([20] * 90)
 assert voice.record(lambda: False) is None
 voice.sd.RawInputStream = fake_mic([20] * 20)
 assert len(voice.record(lambda: False, hold=True, max_seconds=1)) == 32000  # push-to-talk keeps quiet audio too; Gemini sorts it out
+voice.sd.RawInputStream = fake_mic([20] * 5)
+try:
+    voice.record(lambda: False)  # the mic stopped sending (unplugged): a clear error, so hands-free reopens it
+    raise AssertionError("expected an error")
+except RuntimeError as e:
+    assert "device" in str(e)
+
+# echo cancellation (Feature 01): JARVIS's voice on the speaker's clock, taken out of the mic; the mic untouched while JARVIS is quiet
+from jarvis import echo
+import numpy as np
+line = echo.Timeline()
+line.played(np.full(2400, 1000, np.int16).tobytes(), 24000, now=10.0)  # 0.1 s at 24 kHz = 1600 samples at 16 kHz, from t=10
+line.played(np.full(2400, 2000, np.int16).tobytes(), 24000, now=10.0)  # handed over while the first still plays: starts after it
+ref = line.reference(10.2, 3200)
+assert ref[:1600].min() == ref[:1600].max() == 1000 and ref[1600:].min() == 2000
+assert not line.reference(10.05, 1600)[:800].any() and line.reference(10.05, 1600)[800:].min() == 1000
+assert not line.reference(11.15, 1600).any()  # quiet, but within TAIL: the room's echo of the last words still comes
+assert line.reference(11.4, 1600) is None  # quiet for TAIL: the mic passes untouched
+line.played(np.full(24000, 500, np.int16).tobytes(), 24000, now=20.0)  # 1 s queued...
+line.stopped(now=20.25)  # ...cut off after 0.25 s
+ref = line.reference(20.5, 8000)
+assert ref[:4000].min() == 500 and not ref[4000:].any()
+t = np.arange(4 * 24000) / 24000  # a voice-like sound: harmonics of a gliding pitch, in syllables
+far = sum(np.sin(k * 2 * np.pi * np.cumsum(140 + 40 * np.sin(2 * np.pi * 0.7 * t)) / 24000) / k for k in range(1, 20))
+far = (far * (np.sin(2 * np.pi * 3.5 * t) > -0.2) / np.abs(far).max() * 12000).astype(np.int16)
+line, canceller = echo.Timeline(), echo.EchoCanceller(echo.RATE)
+for k in range(40):
+    line.played(far[k * 2400:(k + 1) * 2400].tobytes(), 24000, now=100 + k * 0.1)
+far16 = line.reference(104.0, 64000).astype(float)
+mic = (np.concatenate([np.zeros(1600), far16[:-1600] * 0.5]) + np.random.default_rng(5).standard_normal(64000) * 30).astype(np.int16)  # the room: 0.1 s later, half as loud
+out = np.frombuffer(b"".join(echo.clean(mic[i:i + 1600].tobytes(), 100 + (i + 1600) / 16000, canceller, line) for i in range(0, 64000, 1600)), np.int16)
+db = lambda x: 10 * np.log10(np.mean(x[32000:].astype(float) ** 2))  # after the first 2 s
+assert db(mic) - db(out) > 20, (db(mic), db(out))
+block = mic[:1600].tobytes()
+assert echo.clean(block, 200.0, canceller, line) is block  # nothing played near t=200: untouched, as before this feature
+# the user's first word over JARVIS's first word, on a headset (no echo in the mic): it comes through whole, not taken for echo (16 Dec)
+def voicelike(n, pitch):
+    t = np.arange(n) / 16000
+    x = sum(np.sin(k * 2 * np.pi * np.cumsum(pitch + 40 * np.sin(2 * np.pi * 0.7 * t)) / 16000) / k for k in range(1, 20))
+    return x * (np.sin(2 * np.pi * 3.5 * t) > -0.2) / np.abs(x).max() * 12000
+talk, headset = voicelike(24000, 140).astype(np.int16), np.random.default_rng(1).normal(0, 8, 24000)
+headset[8000:17600] += voicelike(9600, 220) * 0.3  # 0.6 s of the user's, half a second into JARVIS's line
+headset = headset.astype(np.int16)
+def through(c):
+    return voice.level(b"".join(c.process(headset[i:i + 1600], talk[i:i + 1600]).tobytes() for i in range(0, 24000, 1600))[16000:35200])
+spoke_at = voice.level(headset[8000:17600].tobytes())
+assert through(echo._practised()) > spoke_at - 3 and through(echo.EchoCanceller(16000)) < spoke_at - 20, (spoke_at, through(echo._practised()), through(echo.EchoCanceller(16000)))
+with patch.object(echo, "clean", lambda pcm, at: bytes(len(pcm))):  # every block cleaned to silence, as when only JARVIS's echo was heard
+    voice.sd.RawInputStream = fake_mic([3000] * 90)
+    assert voice.record(lambda: False) is None  # the recording gate hears the cleaned audio
+
+# speech detection (Feature 02): Silero tells a voice from noise; the loudness check took a fan for speech
+from jarvis import vad
+core.settings["vad"] = True
+assert vad.on() and vad.status()["ready"]
+def fake_mic_audio(pcm):  # real audio, 0.1 s at a time
+    class Mic:
+        def __init__(self, callback, **kwargs):
+            for i in range(0, len(pcm), 3200):
+                callback(pcm[i:i + 3200])
+        __enter__ = lambda self: self
+        __exit__ = lambda self, *exc: None
+    return Mic
+rng = np.random.default_rng(7)
+fan = np.concatenate([rng.standard_normal(3 * 16000) * 600, rng.standard_normal(6 * 16000) * 20]).astype(np.int16).tobytes()  # 3 s loud fan, then quiet
+voice.sd.RawInputStream = fake_mic_audio(fan)
+assert voice.record(lambda: False) is None  # Silero: no voice, so nothing goes to the cloud
+core.settings["vad"] = False
+voice.sd.RawInputStream = fake_mic_audio(fan)
+assert voice.record(lambda: False) is not None  # the old loudness check would have sent the fan
+core.settings["vad"] = True
+real_session, probs = vad._session, iter([0.9, 0.1, 0.9, 0.9, 0.2, 0.0, 0.0, 0.0, 0.0])
+vad._session = SimpleNamespace(run=lambda names, feed: (np.array([[next(probs)]], np.float32), feed["state"]))
+d = vad.Detector()  # 0.1 s = 3 frames of 32 ms, and what is left over starts the next block
+assert not d.speech(bytes(3200))  # 0.9 0.1 0.9: never two in a row
+assert d.speech(bytes(3200))  # 0.9 again: two in a row across the blocks
+assert not d.speech(bytes(3200))
+core.settings["vad_level"], probs = "low", iter([0.6] * 6)  # "Kam": 0.6 isn't sure enough
+assert not vad.Detector().speech(bytes(6400))
+core.settings["vad_level"], probs = "high", iter([0.6] * 6)  # "Zyada": it is
+assert vad.Detector().speech(bytes(6400))
+core.settings["vad_level"] = "medium"
+probs = iter([0.9, 0.9, 0.9, 0.1, 0.9] + [0.0] * 5)  # how much of a recording is speech: frames 2 and 3 (the first needs a second in a row)
+assert abs(vad.seconds(bytes(1024 * 10)) - 2 * 0.032) < 1e-9
+vad._session, vad.problem = None, "FileNotFoundError: test"  # model missing: the loudness check takes over
+assert not vad.on() and not vad.status()["ready"] and vad.seconds(bytes(2048)) is None
+vad._session, vad.problem = real_session, ""
+
+# finished, or only paused? (Feature 03): the way the last words were spoken and where the sentence stops decide how long a silence ends the turn
+from jarvis import turn
+assert turn.on() and turn.status()["ready"] and 0 <= turn.sure(b"\x10\x27" * 16000) <= 1
+assert turn.picture(b"").shape == turn.picture(bytes(20 * 32000)).shape == (80, 800)
+tone = (np.sin(2 * np.pi * 1000 * np.arange(8 * 16000) / 16000) * 9000).astype(np.int16).tobytes()
+assert abs(int(turn.picture(tone)[:, 400].argmax()) - 27) <= 1  # 1000 Hz is 15 on Slaney's scale of 0-45.2, in 80 bands
+assert all(turn.hangs(t) for t in ["Chrome kholo aur", "file ko", "isko matlab", "open it and", "اس کو", "کھولو اور", "بات یہ جو ہے نا", "खोलो और", "pehla, ", "woh...", "yeh hai na"])
+assert not any(turn.hangs(t) for t in ["", "Chrome kholo", "theek hai na?", "video bhej do.", "phir se", "kya", "بھیج دو۔", "बंद करो।", "stop"])
+real_sure, says = turn.sure, [0.0]
+turn.sure = lambda pcm: asks.append(len(pcm)) or says[0]
+def ends_after(p, text, wait="normal"):  # the silence, in seconds, at which this turn ends
+    core.settings["turn_wait"], says[0] = wait, p
+    asks.clear()
+    t = turn.Turn(lambda: text)
+    return next(q / 10 for q in range(60) if t.over(b"", q / 10))
+asks = []
+assert ends_after(0.98, "video bhej do") == 0.9 and len(asks) == 1  # whole: no slower than before, and the model is asked once a pause
+assert ends_after(0.05, "video bhej do") == 3.0 and ends_after(0.05, "Video bhej do.") == 1.2  # it hangs; it hangs, but is written as whole
+assert ends_after(0.98, "video bhejo aur") == 3.0  # whole by its sound, but "aur" ends no sentence
+assert ends_after(0.05, "haan") == ends_after(0.05, "ruko") == 0.9  # short answers are whole
+assert ends_after(0.05, "") == 1.2  # no words: it was no speech
+assert (ends_after(0.98, "kholo", "fast"), ends_after(0.05, "kholo", "fast")) == (0.6, 2.0) and ends_after(0.05, "kholo", "patient") == 4.5
+core.settings["turn_wait"], says[0], said_so_far = "normal", 0.98, ["Chrome kholo aur"]
+t = turn.Turn(lambda: said_so_far[0])
+assert not any(t.over(b"", q / 10) for q in range(25)) and not t.over(b"", 0.0) and t.p is None  # 2.4 s of thinking, then they go on: one turn
+said_so_far[0] = "Chrome kholo aur gaana chalao"
+assert not t.over(b"", 0.8) and t.over(b"", 0.9)
+said_so_far[0] = "Chrome kholo aur"  # words that come late change the answer, without a new wait
+t = turn.Turn(lambda: said_so_far[0])
+assert not t.over(b"", 1.5)
+said_so_far[0] = "Chrome kholo aur gaana chalao"
+assert t.over(b"", 1.6)
+turn.sure, core.settings["vad"] = real_sure, False
+voice.sd.RawInputStream = fake_mic([0] * 3 + [3000] * 10 + [20] * 40)
+assert len(voice.record(lambda: False, over=lambda audio, quiet: quiet >= 3)) == 43 * 3200  # the recorder asks, and goes by the answer
+core.settings["vad"], real_turn = True, turn._session
+turn._session, turn.problem = None, "FileNotFoundError: test"  # model missing: 0.9 s of silence, as before
+assert not turn.on() and not turn.status()["ready"]
+turn._session, turn.problem = real_turn, ""
+core.settings["turn"] = False
+assert not turn.on()
+core.settings["turn"] = True
 assert all(voice.WAKE.search(t) for t in ["Jarvis, time kya hai", "jaarvis sun", "Jervis", "Jarvees", "جارویس میرے", "جاروس", "جاروِس", "जार्विस", "जारवीस", "जारविस"])
 assert not any(voice.WAKE.search(t) for t in ["what time is it", "jars of jam", "service", "जरूर"])
 assert all(voice.is_stop(t) for t in ["Jarvis ruko", "ruko ruko", "Bas karo.", "Bas!", "Stop.", "Jarvis, band karo", "chup ho jao", "جارویس رکو", "बस करो", "रुको"])
-assert not any(voice.is_stop(t) for t in ["Chrome band karo", "bas ek file bana do", "Jarvis, Downloads kholo", "achha ruko main sochta hoon", "rukhsana ko call karo"])
+assert not any(voice.is_stop(t) for t in ["Chrome band karo", "bas ek file bana do", "Jarvis, Downloads kholo", "achha ruko main sochta hoon", "rukhsana ko call karo",
+                                                "bas start karo", "بس سٹارٹ", "stop the music", "cancel download", "band karo video", "Jarvis", ""])
+assert voice.is_stop("Garmi, garmi, ruk, ruk, ruk, stop.") and voice.is_stop("Jaris ruko") and voice.is_stop("Garvis, stop")  # the name misheard (15 Dec)
+assert not any(voice.is_stop(t) for t in ["gaana roko", "video stop karo", "garmi band karo", "kaise ruk gaya", "service band karo", "garmi", "gaana ruk ruk"])
+assert all(voice.is_stop(t) for t in ["bas karo yaar", "ruko ek minute", "stop it now", "بس کرو", "رک جاؤ", "ruk jao abhi"])
+# a stop order with more words after it: the task ends and the words go to the brain; not a thing's name, nor the opposite
+assert all(voice.stops_first(t) and not voice.is_stop(t) for t in [
+    "Stop karo yaar, stop karo, tum kya kar rahe ho yaar.", "Jarvis ruko, pehle Downloads kholo", "ruk jao main batata hoon", "Stop it, what are you doing",
+    "bas kar do yeh kya hai", "Jaris rukiye main sochta hoon", "رکو پہلے یہ کرو", "स्टॉप करो यार तुम क्या कर रहे हो"])
+assert not any(voice.stops_first(t) for t in ["stop wala button dabao", "ruko mat chalte raho", "stop the music", "gaana stop karo", "bas start karo", "bas kar diya hai maine",
+                                              "ruka hua kaam chalao", "band karo video", "rukhsana ko call karo", "stop kar ke dikhao", "Jarvis", ""])
 assert voice.peak(array.array("h", [1000, -2000, 500]).tobytes()) == 2000
 
 # fallback: a used-up key hands over to the next key, a busy model to the next model
@@ -96,6 +248,26 @@ assert a._call("hi", "test").model_version == "m1" and a.resting[(1, "m1")] > ti
 a.resting.clear()
 a.clients = [fake_key({"m1": 504}), fake_key({}), fake_key({})]
 assert a._call("hi", "test").model_version == "m2"  # a hung model is skipped, not waited on with every key
+# a silent model doesn't keep the user waiting (66 s on 15 Dec): the next one is asked too, the first answer counts, and the silent one rests.
+# One that is only slow still gets to answer when nobody else can
+def slow_key(seconds, fails={}):
+    quick = fake_key(fails)
+    return SimpleNamespace(models=SimpleNamespace(generate_content=lambda model, **kw: (time.sleep(seconds if model == "m1" else 0),
+                                                                                     quick.models.generate_content(model, **kw))[1]))
+a.resting.clear()
+a.clients, agent.SLOW, began = [slow_key(1.5)], (0.1, 0.1), time.time()
+assert a._call("hi", "test").model_version == "m2" and time.time() - began < 1 and a.resting["m1"] > time.time() + 40
+a.resting.clear()
+a.clients = [slow_key(0.4, {"m2": 429})]
+assert a._call("hi", "test").model_version == "m1" and "m1" not in a.resting
+# the same model on the next key comes first: it answers, and only the silent key rests. Both silent: then the next model
+a.resting.clear()
+a.clients, began = [slow_key(1.5), slow_key(0)], time.time()
+assert a._call("hi", "test").model_version == "m1" and time.time() - began < 1 and (1, "m1") in a.resting and "m1" not in a.resting
+a.resting.clear()
+a.clients, began = [slow_key(1.5), slow_key(1.5), slow_key(0)], time.time()
+assert a._call("hi", "test").model_version == "m2" and time.time() - began < 1 and "m1" in a.resting
+a.clients, agent.SLOW = [fake_key({})], (4, 8)
 a.resting.clear()
 a.clients = [fake_key({"m1": 429, "m2": 429})] * 3
 try:
@@ -129,14 +301,46 @@ def fake_step(busy_at=None):
 a = Agent()
 a.clients, said_lines[:], tools._said["at"] = [fake_step(busy_at=3), fake_step()], [], 0
 assert a.ask("Ek project banao")[1] == "Ho gaya." and said_lines == ["Shuru!"] and len(a.history) == 4  # turn, call, result, reply
+# "maine band kar diya" before any tool did it, or right after one that failed, isn't spoken (16 Dec); a plan, and a deed that was done, are
+say_call = lambda text: types.FunctionCall(name="say", args={"message": text})
+for text, did, spoken in (("Maine ek off kar diya hai.", {}, False), ("Ek band karti hoon.", {}, True), ("Maine ek off kar diya hai.", {("youtube", "{}"): "Error: nothing was done."}, False),
+                          ("Maine ek off kar diya hai.", {("youtube", "{}"): "Paused now: x"}, True), ("Maine ek off kar diya hai.", {("say", "{}"): "Said."}, False)):
+    said_lines[:], tools._said["at"] = [], 0
+    assert (agent._run(say_call(text), {"say": tools.say}, dict(did), [0]) == agent.EARLY) is not spoken and bool(said_lines) is spoken, (text, did)
+# the brain thinks a little before it acts; hearing, summaries and the like don't need it
+levels = []
+def level_of(model, contents, config):
+    levels.append(config.thinking_config.thinking_level)
+    return types.GenerateContentResponse(candidates=[types.Candidate(content=types.Content(role="model", parts=[types.Part.from_text(text="Theek.")]))])
+a.clients = [SimpleNamespace(models=SimpleNamespace(generate_content=level_of))]
+a._call("x", "chat", chat=True), a._call("x", "compact")
+assert levels == [types.ThinkingLevel.LOW, types.ThinkingLevel.MINIMAL], levels
 # stopped mid-task: the step under way finishes, no new step starts, and the history has no call left without its result
 a.clients, said_lines[:], tools._said["at"] = [fake_step()], [], 0
 assert a.ask("Ek project banao", stopped=lambda: bool(said_lines))[1] == "Ji, rok diya." and said_lines == ["Shuru!"]
 assert [c.role for c in a.history[-4:]] == ["user", "model", "user", "model"] and "Stopped" in a.history[-1].parts[0].text
-heard_turns = []  # overheard talk is marked, and the model may answer <quiet>
-a.clients = [SimpleNamespace(models=SimpleNamespace(generate_content=lambda model, contents, config: heard_turns.append(contents[-1].parts[0].text) or
-    types.GenerateContentResponse(candidates=[types.Candidate(content=types.Content(role="model", parts=[types.Part.from_text(text="<quiet>")]))])))]
-assert a.ask("haan main aa raha hoon", kind="overheard")[1] == "<quiet>" and "open mic, no name" in heard_turns[0]
+# words said while a task runs join it at its next step; words too late for it come back as leftover: nothing said is lost
+seen_notes = []
+def noted(model, contents, config):
+    seen_notes.append(contents[-1].parts[0].text or "")
+    if len(seen_notes) == 1:
+        assert a.note("aur Downloads bhi dekh lo")  # said while the model was thinking
+        part = types.Part.from_function_call(name="list_folder", args={"folder": str(core.ROOT)})
+    else:
+        assert a.note("phir YouTube bhi")  # said while the final answer was being written
+        part = types.Part.from_text(text="Dono dekh liye.")
+    return types.GenerateContentResponse(candidates=[types.Candidate(content=types.Content(role="model", parts=[part]))])
+a.clients = [SimpleNamespace(models=SimpleNamespace(generate_content=noted))]
+assert a.ask("Desktop dekho")[1] == "Dono dekh liye." and "aur Downloads bhi dekh lo" in seen_notes[1] and a.leftover == ["phir YouTube bhi"]
+assert not a.note("koi kaam nahi chal raha")  # no task running: the words become a message of their own
+# short-term memory: the last messages ride in the system prompt, word for word, also after older turns are summarized
+prompt = a._system()
+assert "User (" in prompt and "): Desktop dekho" in prompt and "while you worked): aur Downloads" in prompt and "JARVIS: Dono dekh liye." in prompt
+a.history = []
+assert "Desktop dekho" in a._system()
+for i in range(12):
+    a.recent.append(f"User: {i}")
+assert len(a.recent) == agent.RECENT and "User: 11" in a._system() and "User: 3\n" not in a._system()
 answers = iter([[], [types.Part.from_text(text="Ji.")]])  # an empty answer first, as seen in real use
 a.clients = [SimpleNamespace(models=SimpleNamespace(generate_content=lambda model, contents, config: types.GenerateContentResponse(
     candidates=[types.Candidate(content=types.Content(role="model", parts=next(answers)))])))]
@@ -151,7 +355,7 @@ def scripted(*parts):
 client, heard = scripted(types.Part.from_text(text="[cheerful] Bilkul, abhi banata hoon!"),
                          types.Part.from_function_call(name="list_folder", args={"folder": str(core.ROOT)}), types.Part.from_text(text="Ho gaya."))
 a.clients = [client]
-assert a.ask("Ek calculator bana do")[1] == "Ho gaya." and "called no tool" in heard[1] and len(heard) == 3
+assert a.ask("Ek calculator bana do")[1] == "Ho gaya." and "ends your turn" in heard[1] and len(heard) == 3
 client, heard = scripted(types.Part.from_text(text="Main bana rahi hoon."), types.Part.from_text(text="Main bana rahi hoon."))
 a.clients = [client]
 assert a.ask("Ek calculator bana do")[1] == "Main bana rahi hoon." and len(heard) == 2
@@ -162,6 +366,71 @@ story = "Ek din woh boli ke main roz subah jaldi uthti hoon aur kaam karti hoon.
 client, heard = scripted(types.Part.from_text(text=story))
 a.clients = [client]
 assert a.ask("Ek kahani sunao")[1].strip() == story.strip() and len(heard) == 1
+# "I'll remember" without the memory tool is sent back once, also after other work; with it, or with memory switched off, it stands
+claim, saved = types.Part.from_text(text="Theek hai, main yaad rakhungi."), core.MEMORY.read_text(encoding="utf-8") if core.MEMORY.exists() else None
+client, heard = scripted(types.Part.from_function_call(name="list_folder", args={"folder": str(core.ROOT)}), claim,
+                         types.Part.from_function_call(name="memory", args={"action": "add", "note": "Likes short answers"}), claim)
+a.clients = [client]
+assert a.ask("Jawab chhote diya karo")[1] == claim.text and len(heard) == 4 and "memory tool was not called" in heard[2]
+assert "- Likes short answers" in core.MEMORY.read_text(encoding="utf-8")
+core.MEMORY.unlink() if saved is None else core.MEMORY.write_text(saved, encoding="utf-8")
+client, heard = scripted(claim, claim)
+a.clients = [client]
+assert a.ask("Jawab chhote diya karo")[1] == claim.text and len(heard) == 2  # one reminder, no loop
+core.settings["memory"] = False
+client, heard = scripted(claim)
+a.clients = [client]
+assert a.ask("Jawab chhote diya karo")[1] == claim.text and len(heard) == 1
+core.settings["memory"] = True
+assert all(agent.REMEMBERS.search(t) for t in ("yaad rakhoongi ji", "Maine yaad rakh liya", "yaad kar liya hai", "I'll remember that"))
+assert not any(agent.REMEMBERS.search(t) for t in ("Mujhe yaad hai", "main yaad dila dungi", "yaad rakhiye ke kal chutti hai", "Do you remember?"))
+# a reply right after a step that failed, or whose result isn't known, goes back once: "sent" was said three times of messages that weren't
+for bad in ("Error: the text did NOT arrive", "Typed. It is not certain that it was sent: look before you report it.", tools.NO):
+    assert agent._unkept("Ho gaya hai.", {"computer"}, ["ok", bad])[1].startswith("Aakhri qadam"), bad
+assert agent._unkept("Ho gaya hai.", {"computer"}, ["Error: no window", "Typed 5 characters, pressed Enter."]) is None
+assert agent._unkept("Yeh profile nahi mili. Kaun si kholun?", {"open_chrome"}, ["Error: no such profile"]) is None  # it asks: nothing is claimed
+assert agent._unkept("Khol diya hai. Aur kuch?", {"open_chrome"}, ["Error: no such profile"])[1].startswith("Aakhri qadam")
+# "sent" needs a step of this turn that sent something; "not sent" and turns without the computer are left alone
+for text in ("Bilal ko message bhej diya hai.", "Photo bhej di gayi hai!", "I have sent it.", "Wo nahi mila tha, lekin message bhej diya hai."):
+    assert agent._unkept(text, {"computer"}, ["Switched to Chat."])[0] == agent.NOT_SENT, text
+    for proof in ("Typed 5 characters into field \"Message\", pressed Enter, and the field has let go of them.", 'Did click on button "Send".', "Pressed Enter."):
+        assert agent._unkept(text, {"computer"}, [proof, "Switched to Chat."]) is None, proof
+for text in ("Picture nahi bheji gayi.", "Message abhi tak nahi bhej diya gaya.", "It was not sent."):
+    assert agent._unkept(text, {"computer"}, ["Switched to Chat."]) is None, text
+assert agent._unkept("Message bhej diya hai.", {"worker"}, ["Started job w1"]) is None
+# a browser the results don't name isn't where it was opened (16 Dec); a "not", plain "Chrome" and a turn without a browser are no such claim
+beta, plain = ["Opened in Chrome Beta, in a new window: https://x.org"], ["Opened in Chrome (profile Amna · Amna Khan), in a new window: https://x.org"]
+for text, results, right in (("Maine regular Chrome mein website khol di hai.", beta, "Chrome Beta"), ("Google Chrome mein khol diya hai.", beta, "Chrome Beta"),
+                             ("Chrome Beta mein khol di hai.", plain, "Chrome"), ("Maine Edge khol diya hai.", beta, "Chrome Beta")):
+    told = agent._unkept(text, {"open_chrome"}, results)
+    assert told and f"the results of this turn name {right}:" in told[0], text
+for text, results in (("Chrome mein khol di hai.", beta), ("Google Chrome Beta mein khol di hai.", beta), ("Normal Chrome mein khol di hai.", plain),
+                      ("Chrome Beta mein khol di hai, normal Chrome mein nahi.", beta), ("Normal Chrome mein khol diya hai.", ["ok"]), ("Normal Chrome mein kholun?", beta)):
+    assert agent._unkept(text, {"open_chrome"}, results) is None, text
+# a deed is told, and no tool ran at all (15 Dec: "I have told him", after nothing): back once. Talk, refusals and older deeds may stand
+for text in ("Ji, maine Bilal ko keh diya hai ke gaari tayyar hai. Sab set hai!", "YouTube khol diya hai.", "I've opened it for you.", "Note kar liya hai."):
+    assert agent._unkept(text, set())[0] == agent.NOT_DONE and agent._unkept(text, {"say"}, ["Said. Keep working."])[0] == agent.NOT_DONE, text
+for text in ("Maine abhi tak nahi bheja.", "Wo message main ne pehle hi bhej diya tha.", "Aap ne bohat achha kaam kar liya hai!", "Kya aap ne file bana li hai?",
+             "Agar aap ne khol diya hai to bata dein.", "Pakistan ne match jeet liya hai.", "Main theek hoon, aap sunaiye."):
+    assert agent._unkept(text, set()) is None, text
+assert agent._unkept("YouTube khol diya hai.", {"open_chrome"}, ["Opened in Chrome Beta"]) is None
+assert agent._unkept("Bilal ko keh diya hai.", {"computer"}, ["Switched to Chat."])[0] == agent.NOT_SENT
+assert agent._unkept("Message bhej diya hai.", {"computer"}) is None  # an engine that doesn't show its steps' results can't be judged by them
+assert agent._unkept("Bhej diya hai.", {"computer"}, ["Did click on Send.\nNothing on the screen changed, so it may have had no effect. Don't repeat it blindly: look first."])
+# after some work too, a reply must not end on a deed to come; a report, a state, or a word handed to the user may stand
+for text in ("File window khul gayi hai, main abhi bhej deti hoon!", "[cheerful] Main dobara koshish karti hoon.", "Opened it. I'll send it now."):
+    assert agent._unkept(text, {"computer"}, ["has let go of them"])[0] == agent.NUDGE, text
+for text in ("Photo bhej di hai.", "Main ye nahi kar sakti hoon.", "Aap bata dein, main bhej deti hoon.", "Kya main bhej doon?", "Jab aap kahein ge main bhej deti hoon.",
+             "Main dekh rahi hoon ke ye khula hai. Sab theek hai.", "Main aap ke jawab ka intezar kar rahi hoon."):
+    assert agent._unkept(text, {"computer"}, ["has let go of them"]) is None, text
+# words said as the last task ended are marked, so that a repeated sentence isn't done twice
+client, heard = scripted(types.Part.from_text(text="Ji, wo ho chuka hai."))
+a.clients = [client]
+assert a.ask("usko bhi keh do", kind="late")[1] == "Ji, wo ho chuka hai." and " · late] usko" in heard[0]
+done_it = types.Part.from_text(text="Bhej diya hai.")
+client, heard = scripted(types.Part.from_function_call(name="computer", args={"action": "click", "target": "99"}), done_it, done_it)
+a.clients = [client]
+assert a.ask("Usay salam bhejo")[1] == done_it.text and len(heard) == 3 and agent.NOT_SENT[:60] in str(heard[2])  # asked back once, no loop
 # stuck: the same call with the same result again, or three failures in a row, comes back with a note to change course
 done, fails = {}, [0]
 flaky = {"fetch": lambda **kw: "Error: 404 Not Found", "ok": lambda: "done", "script": lambda: "Traceback (most recent call last): x\n(exit code 1)"}
@@ -204,7 +473,9 @@ class Speaker:
     __enter__ = lambda self: self
     __exit__ = lambda self, *exc: None
     write = lambda self, pcm: played.append(pcm)
-    abort = lambda self: None
+    abort = lambda self: played.append("silent")
+    start = lambda self: played.append("on")
+    latency = 0.0
 def broken(*args):
     raise RuntimeError("down")
     yield
@@ -214,11 +485,12 @@ real_speaker, real_live, real_keys, played, started = voice.sd.RawOutputStream, 
 voice.sd.RawOutputStream = Speaker
 voice_keys(fake_voice_key(429), fake_voice_key())
 assert voice.say("[warm] Salam. [laugh] Haan.", "female", lambda: False, lambda: started.append(1)) == "gemini-3.8-flash-tts"
-assert played == [b"warm|Salam. <laugh> Haan."] and started == [1] and voice._rest[(0, "gemini-3.8-flash-tts")] > time.time()
+A = voice.ACCENT  # every line carries the Urdu accent direction, after its tone
+assert played == [f"warm; {A}|Salam. <laugh> Haan.".encode()] and started == [1] and voice._rest[(0, "gemini-3.8-flash-tts")] > time.time()
 played.clear()
 voice_keys(fake_voice_key())
 voice.say("[warm] Salam. [excited] Ho gaya!", "female", lambda: False)
-assert played == [b"warm|Salam.+excited|Ho gaya!"]  # the whole reply in one request, each tone its own part
+assert played == [f"warm; {A}|Salam.+excited; {A}|Ho gaya!".encode()]  # the whole reply in one request, each tone its own part
 played.clear()
 voice_keys(fake_voice_key(429))
 voice._live = lambda client, model, parts, name: iter([b"live"])
@@ -227,6 +499,28 @@ played.clear()
 voice_keys(fake_voice_key())
 voice.say("Hello", "male", lambda: True)
 assert played == []  # stopped before a sound
+# the user talks over it: silent at once, then on from the gap between two words just before; what they didn't hear is told when new words end it
+LINE, loud_s, gap_s = "Pehla hissa yahan hai, dusra hissa wahan hai.", b"\x10\x27" * 24000, b"\0\0" * 2400
+voice._live = lambda client, model, parts, name: iter([loud_s + gap_s + loud_s])  # 1 s of sound, 0.1 s of nothing, 1 s of sound
+for ending, goes_on in ((False, True), (True, False)):
+    voice_keys(fake_voice_key(429))
+    played.clear()
+    begun, cuts, waits = [], [], iter([True] * 3)
+    pieces = lambda: sum(isinstance(p, bytes) for p in played)
+    voice.say(LINE, "male", lambda: ending and "silent" in played, lambda: begun.append(1), lambda: pieces() >= 13 and next(waits, False), cuts.append)
+    if goes_on:
+        at = played.index("silent")
+        assert at == 13 and played[at + 1] == "on" and "silent" not in played[at + 1:] and begun == [1, 1] and not cuts
+        after = b"".join(played[at + 2:])  # from inside the gap, 1 s in: every word of the second half, and none of the first half again
+        assert gap_s[:2400] in after[:4800] and after.count(b"\x10\x27" * 24000) == 1 and len(after) <= len(gap_s + loud_s), len(after)
+    else:
+        assert played[-1] == "silent" and cuts == ["hai, dusra hissa wahan hai."], cuts  # about there: rather a word twice than one lost
+for text, on in (("Haan, ab aage bolo.", True), ("jaari rakho", True), ("theek hai", False), ("aage wali dukaan batao", False), ("go on", True)):
+    assert voice.is_go_on(text) is on, text
+assert voice._unsaid("[warm] Ek do teen", 1) == "" and voice._unsaid("[warm] Ek do teen", 0) == "Ek do teen"
+for text, nod in (("Hmm, acha", True), ("theek hai", True), ("haan haan aage bolo", True), ("ٹھیک ہے", True), ("हाँ ठीक है", True), ("Jarvis", False),
+                  ("theek hai, gaana chalao", False), ("nahi", False), ("ruko", False), ("", False), ("acha yeh kya hai", False)):
+    assert voice.is_nod(text) is nod, text
 voice_keys(fake_voice_key(429))
 voice._live = broken
 try:
@@ -285,10 +579,13 @@ voice.sd.RawOutputStream, voice._live, core.KEYS = real_speaker, real_live, real
 
 # speech queue: updates while JARVIS works, then the reply, in order; a line from an older turn stays silent
 import main
+from jarvis import bar, presence
 api = main.Api.__new__(main.Api)  # just the speaking part, without the window, mic or Gemini
-api._lines, api._turn, api._working, api._inbox, api._quiet, api._followup = queue.Queue(), 2, 2, queue.Queue(), threading.Event(), 0
+api._lines, api._turn, api._working, api._inbox, api._quiet = queue.Queue(), 2, 2, queue.Queue(), threading.Event()
 spoken_lines, real_say = [], voice.say
-voice.say = lambda text, gender, stopped, started=lambda: None: spoken_lines.append(text) or "m"
+voice.say = lambda text, gender, stopped, *_: spoken_lines.append(text) or "m"
+api._held, api._drop, api._line, api._unheard, api._known = threading.Event(), threading.Event(), None, "", {}
+api._bar = bar.Bar(core.settings, {})
 threading.Thread(target=api._speaker, daemon=True).start()
 for line in [(2, "[cheerful] Shuru!", False), (1, "purana jawab", True), (2, "Ho gaya.", True)]:
     api._lines.put(line)
@@ -297,13 +594,383 @@ api.send("Jarvis ruko")  # a stop word ends the task and the voice, and is not a
 assert api._turn == 3 and api._inbox.empty()
 api.send("Jarvis, Desktop pe kya hai?")
 assert api._inbox.get_nowait() == (4, "Jarvis, Desktop pe kya hai?", "user")
+# "aage bolo" after "ruko" says the rest that was cut off, without asking the brain; with nothing cut off it is a message like any other
+api._unheard = "dusra hissa."
+api._quiet.clear()
+api.send("haan ab aage bolo")
+assert api._quiet.wait(3) and spoken_lines[-1] == "dusra hissa." and api._inbox.empty()
+api._unheard = ""
+api.send("aage bolo")
+assert api._inbox.get_nowait()[1] == "aage bolo"
+# a word of its own (awareness): shown with its reason, spoken, and known to the brain for an answer like "haan"; in the chats only if allowed
+shown_self, real_emit, core.emit, real_transcript, kept_self = [], core.emit, lambda event, **d: shown_self.append(d.get("text", d.get("value"))), core.transcript, []
+core.transcript, api._agent, keep_before = lambda who, text: kept_self.append(text), SimpleNamespace(recent=[]), core.settings["aware_keep"]
+for keep in (False, True):
+    core.settings["aware_keep"] = keep
+    api._quiet.set()
+    api._remark("Report tayyar hai.", "aap wapas aaye")
+    assert api._quiet.wait(3) and spoken_lines[-1] == "Report tayyar hai." and len(kept_self) == keep
+assert "💡 Report tayyar hai.\n(Abhi kyun: aap wapas aaye)" in shown_self and shown_self[-1] == "idle" and "because aap wapas aaye: Report" in api._agent.recent[0]
+core.emit, core.transcript, core.settings["aware_keep"] = real_emit, real_transcript, keep_before
 voice.say = real_say
 voice._clients, voice._rest = {}, {}
+# hands-free drops nothing said, without "Jarvis" too: a new message when JARVIS is free, a note to the task while it works
+heard_texts, sent, noted_texts, busy = [], [], [], [False]
+def fake_hear(stopped, **kwargs):
+    if len(heard_texts) == 1:
+        core.settings["handsfree"] = False
+    return heard_texts.pop(0)
+def hands_free(*heard, mic="HP"):
+    core.settings["handsfree"], heard_texts[:], sent[:], noted_texts[:] = True, list(heard), [], []
+    real_device, echo.device = echo.device, lambda kind: mic
+    try:
+        api._handsfree()
+    finally:
+        echo.device = real_device
+api._record, api._read, api.send = fake_hear, lambda text, level: (text, level), lambda text, kind="user": sent.append(text)
+api._edge, api._mic, api._voices, api._muted, api._ptt, api._holder, api._lock = False, None, main.deque(maxlen=10), False, (False, 0), 0, threading.Lock()
+api._agent = SimpleNamespace(note=lambda text: busy[0] and not noted_texts.append(text))
+hands_free(("desktop pe kya hai", 56), ("", 0), ("theek hai", 55))
+assert sent == ["desktop pe kya hai", "theek hai"]
+busy[0] = True  # a task runs: the words go into it, a stop word still stops
+hands_free(("aur downloads bhi", 54), ("ruko", 50))
+assert noted_texts == ["aur downloads bhi"] and sent == ["ruko"]
+busy[0] = False
+# another program is in a call: only the choice "pause" closes the mic of hands-free, and only for as long as the call lasts
+saved_call, api._bar.call = core.settings["bar_call"], "zoom.exe"
+for choice, closed in (("hide", False), ("pause", True), ("show", False)):
+    core.settings["bar_call"] = choice
+    assert api._in_call() is closed
+core.settings["bar_call"] = "pause"
+threading.Timer(0.3, lambda: setattr(api._bar, "call", "")).start()
+start = time.time()
+hands_free(("call ke baad", 55), ("", 0), mic="Call")
+assert sent == ["call ke baad"] and time.time() - start >= 0.3
+core.settings["bar_call"] = saved_call
+# a far voice (TV, someone across the room) comes in far quieter than the user's own: dropped only past FAR_DB, never while learning
+hands_free(("TV ki awaaz", 30), ("dheemi baat", 45), ("bas", 20), ("Jarvis bas", 20))
+assert sent == ["dheemi baat", "Jarvis bas"], sent  # 26 dB under the usual: dropped; 11 dB under: the user speaking softly; "bas" too, unless JARVIS is named
+hands_free(("naya mic", 30), mic="Realtek")  # another mic (headset out): learns its level again instead of dropping
+assert sent == ["naya mic"]
+assert api._known["HP"] == [56, 55, 54, 45] and json.loads(core.LOUDNESS.read_text(encoding="utf-8"))["Realtek"] == [30], api._known
+# known from the last start; only what is surely the user's shifts the measure, so a TV that gets through can't become "usual"; by name it
+# counts from anywhere
+api._mic, api._known = None, {"HP": [66, 68, 67]}
+hands_free(("TV", 40), ("TV zor se", 52), ("Jarvis, sun lo", 45), ("meri baat", 60))
+assert sent == ["TV zor se", "Jarvis, sun lo", "meri baat"] and api._known["HP"] == [66, 68, 67, 45, 60], (sent, api._known)
+# the user talks over JARVIS: a nod, noise or a far voice leave its line as it is, words for the task or a new message end it
+api._mic, api._known = None, {"HP": [66, 68, 67]}
+for line, heard, works, ends, went in (("Kahani yeh hai.", ("hmm acha", 66), False, False, []), ("Kahani yeh hai.", ("TV", 40), False, False, []),
+                                       ("Kya bhej doon?", ("haan", 66), False, False, ["haan"]), ("Dekh rahi hoon.", ("haan theek hai", 66), True, False, []),
+                                       ("Dekh rahi hoon.", ("aur woh bhi", 66), True, True, []), ("Kahani yeh hai.", ("mausam batao", 66), False, False, ["mausam batao"])):
+    api._line, busy[0] = line, works
+    api._held.set(), api._drop.clear()
+    api._holder = 1
+    hands_free(heard)
+    assert sent == went and api._drop.is_set() == ends and not api._held.is_set() and noted_texts == (["aur woh bhi"] if ends else []), (line, heard, sent)
+api._line, busy[0] = None, False
+api._drop.clear()
+# the mic is open again while the last words are still being understood, and the voice stays held by the words that came meanwhile
+order, api._held = [], threading.Event()
+def slow_read(text, level):
+    time.sleep(0.2)
+    order.append(("read", text, api._held.is_set()))
+    return text, level
+def quick_record(stopped, wait):
+    order.append(("record", wait))
+    if wait == 2:
+        api._holder = 2
+        api._held.set()
+        while len(order) < 3:  # the first recording is read while this one runs
+            time.sleep(0.01)
+        time.sleep(0.05)
+        order.append(("still held", api._held.is_set()))
+        core.settings["handsfree"] = False
+    return ("pehli", 66) if wait == 1 else ("doosri", 66)
+real_parts, api._record, api._read = (api._record, api._read), quick_record, slow_read
+hands_free()
+assert order == [("record", 1), ("record", 2), ("read", "pehli", True), ("still held", True), ("read", "doosri", True)] and sent == ["pehli", "doosri"], order
+assert not api._held.is_set()
+api._record, api._read = real_parts
+# "haan" to an open question answers it: it is no new message and no word for the running task; anything else typed or sent closes it with no
+said = []
+real_speak, core.speak = core.speak, lambda text: None
+for text, kept, answer in (("haan", [], True), ("acha chhodo, gaana chalao", ["acha chhodo, gaana chalao"], None)):
+    ask = threading.Thread(target=lambda: said.append(real_confirm("Save karun?", voice=True)))
+    ask.start()
+    while not core.asking():
+        time.sleep(0.01)
+    hands_free((text, 60))
+    assert sent == kept and core.asking() == (answer is None), (sent, text)
+    core.settle(False), ask.join(2)
+assert said == [True, False]
+core.speak = real_speak
+# Mute: the mic isn't opened at all until Unmute; the recording that runs when it is pressed ends; hands-free switched on again listens
+seen_open = []
+def muted_hear(stopped, **kwargs):
+    seen_open.append((api._muted, stopped()))
+    if len(seen_open) == 1:
+        api.mute(True)
+        assert stopped()  # the open recording ends at once
+        threading.Timer(0.5, api.mute, [False]).start()
+        return "pehle kahi baat", 56
+    core.settings["handsfree"] = False
+    return "baad ki baat", 56
+api._record, began = muted_hear, time.time()
+hands_free()
+assert seen_open == [(False, False)] * 2 and time.time() - began >= 0.5 and sent == ["pehle kahi baat", "baad ki baat"], (seen_open, sent)
+api.mute(True)  # kept for the next start; hands-free switched off or on forgets it
+assert json.loads(core.SETTINGS.read_text(encoding="utf-8"))["muted"] is True
+api._record, saved_hf = fake_hear, core.settings["handsfree"]
+real_save, core.save_settings = core.save_settings, lambda: None
+api.set("handsfree", False)
+assert api._muted is False and core.settings["muted"] is False
+core.save_settings, core.settings["handsfree"] = real_save, saved_hf
+# the global key: combinations that would take typing, copying or Windows' own keys away from the user are refused
+from jarvis import hotkey
+for combo in ("f9", "ctrl+space", "ctrl+alt+j", "win+shift+f5", "Alt+F8"):
+    assert hotkey.check(combo), combo
+for combo in ("a", "space", "shift+space", "ctrl+c", "shift+a", "f12", "alt+f4", "ctrl+alt", "semicolon", ""):
+    try:
+        hotkey.check(combo)
+    except ValueError as e:
+        assert str(e)
+    else:
+        raise AssertionError(combo)
+# real Windows registration (F22-F24: on no keyboard), with the press itself only pretended
+pressed, key_log = [False], []
+real_held, hotkey.held = hotkey.held, lambda codes: pressed[0]
+key = hotkey.Hotkey(lambda: key_log.append("down"), lambda: key_log.append("up"))
+def hit(seconds=0.1):
+    pressed[0] = True
+    hotkey.user32.PostThreadMessageW(key._thread, hotkey.WM_HOTKEY, 1, 0)
+    time.sleep(seconds)
+    pressed[0] = False
+    time.sleep(0.1)
+assert key.use("f23") == "" and key.use("f23") == ""
+hit()
+assert key_log == ["down", "up"], key_log
+hotkey.user32.PostThreadMessageW(key._thread, hotkey.WM_HOTKEY, 1, 0)  # JARVIS's own press of it: up again before it is looked at
+time.sleep(0.1)
+assert key_log == ["down", "up"]
+other = hotkey.Hotkey(None, None)
+assert other.use("f24") == "" and "kisi aur app" in key.use("f24") and key.combo == "f23"  # taken: the old one stays
+assert "Ctrl + C" in key.use("ctrl+c") and key.combo == "f23"
+hit()
+assert key_log == ["down", "up"] * 2
+assert other.use("") == "" and not other._thread
+time.sleep(0.1)
+assert key.use("f24") == "" and other.use("f23") == ""  # each combination given back is free for others
+other.use(""), key.use("")
+hotkey.held = real_held
+# held = one recording, released = sent, whoever started it; a second button meanwhile starts nothing; hands-free needs none, Mute does
+talker = main.Api.__new__(main.Api)
+talker._ptt, talker._turn, talker._muted, talker._key_t, talker._key_test = (False, 0), 0, False, 0, None
+talker._mic, talker._voices, talker._known = None, main.deque(maxlen=10), {}
+takes, gone = [], []
+def held_hear(stopped, hold=False):
+    takes.append("on")
+    while not stopped():
+        time.sleep(0.01)
+    takes.append("off")
+    return "key se kaha", 60
+talker._hear, talker.send, saved_hf = held_hear, gone.append, core.settings["handsfree"]
+core.settings["handsfree"] = False
+talker._key_down(), time.sleep(0.05)
+threading.Thread(target=talker.ptt, args=(True, int(time.time() * 1000) + 5)).start()  # Space too, while the key is held
+time.sleep(0.05)
+assert takes == ["on"]
+talker._key_up(), time.sleep(0.05)
+assert takes == ["on", "off"] and gone == ["key se kaha"]
+talker._key_down(), talker._key_up(), time.sleep(0.05)  # a tap: its release is never missed
+assert takes[2:] == ["on", "off"]
+threading.Thread(target=talker.ptt, args=(True, int(time.time() * 1000) + 50)).start()  # Space first: the key neither records nor ends it
+until = time.time() + 5
+while len(takes) < 5 and time.time() < until:  # a busy PC starts it later
+    time.sleep(0.01)
+talker._key_down(), talker._key_up(), time.sleep(0.05)
+assert takes[4:] == ["on"]
+talker.ptt(False, int(time.time() * 1000) + 500), time.sleep(0.05)
+assert takes[4:] == ["on", "off"]
+talker._ptt, core.settings["handsfree"] = (False, 0), True
+talker._key_down(), talker._key_up(), time.sleep(0.05)
+assert len(takes) == 6  # hands-free hears it anyway
+talker._muted = True
+talker._key_down(), time.sleep(0.05), talker._key_up(), time.sleep(0.05)
+assert len(takes) == 8 and len(gone) == 4
+talker._hear, talker._ptt = (lambda stopped, hold=False: ("", 0)), (False, 0)  # ended by itself with the key down: the next press counts
+talker._key_down(), time.sleep(0.05)
+assert talker._ptt[0] is False
+# the Settings: saved only when Windows gave the key; a refusal keeps the old one; Clear, and on again = the default
+talker._key = SimpleNamespace(use=lambda combo: "nahi mili" if combo == "ctrl+alt+x" else used_keys.append(combo) or "")
+used_keys, saves, real_save = [], [], core.save_settings
+core.save_settings = lambda: saves.append(core.settings["hotkey"])
+saved_key = core.settings["hotkey"], core.settings["hotkey_on"]
+core.settings.update(hotkey="f9", hotkey_on=True)
+assert talker.hotkey("ctrl+space", True) == {"key": "Ctrl + Space", "on": True, "error": ""} and saves == ["ctrl+space"]
+assert talker.hotkey("ctrl+alt+x", True)["error"] == "nahi mili" and core.settings["hotkey"] == "ctrl+space" and used_keys[-1] == "ctrl+space"
+assert talker.hotkey("", False) == {"key": "", "on": False, "error": ""} and used_keys[-1] == ""
+assert talker.hotkey(None, True)["key"] == "F9" and used_keys[-1] == "f9"
+core.settings["hotkey"], core.settings["hotkey_on"] = saved_key
+core.save_settings, core.settings["handsfree"] = real_save, saved_hf
+# the mini bar: on the desktop only while JARVIS's window is minimized, out of the way of JARVIS's own mouse and (as chosen) of a call; switched
+# off, nothing of it runs. The program that draws it is stood in for: what it was told, and what "was pressed"
+class FakeBar:
+    made = []
+    def __init__(self, *args, **kwargs):
+        self.told, self.pressed, self.code = [], queue.Queue(), None
+        self.stdin = SimpleNamespace(write=lambda line: self.told.append(json.loads(line)), flush=lambda: None, close=lambda: setattr(self, "code", 0))
+        self.stdout, self.pid = iter(self.pressed.get, None), 1
+        FakeBar.made.append(self)
+    def poll(self):
+        return self.code
+real_popen, bar.subprocess.Popen = bar.subprocess.Popen, FakeBar
+pressed, look = [], {"bar": True, "bar_top": True, "bar_at": [40, 900], "bar_call": "hide"}
+mini = bar.Bar(look, {"stop": lambda: pressed.append("stop"), "answer": lambda words: pressed.append(words)})
+core.watchers.append(mini.heard)
+core.emit("state", value="thinking")
+mini.tell(hands=True, muted=False)
+assert not FakeBar.made  # the window is open: nothing was started
+mini.window(True)
+shown = FakeBar.made[0].told
+assert shown[0]["up"] and shown[0]["at"] == [40, 900] and shown[0]["state"] == "thinking" and shown[0]["hands"]  # it starts knowing everything
+core.emit("confirm", id=3, command="Delete x")
+core.emit("message", role="note", text="🔔 yaad")
+core.emit("message", role="user", text="suno")
+assert shown[1] == {"ask": "Delete x", "id": 3} and shown[2:] == [{"text": "suno"}]
+core.emit("confirmed")
+mini.tell(hands=True, muted=False)  # nothing new: nothing is sent
+assert shown[3:] == [{"ask": ""}]
+mini.step_aside(True), mini.step_aside(True), mini.step_aside(False)
+assert [m["up"] for m in shown[4:]] == [False, True]
+mini.call = "zoom.exe"
+mini.refresh()
+assert shown[-1] == {"up": False}
+look["bar_call"] = "show"
+mini.refresh()
+assert shown[-1]["up"]
+for line in ("stop", "answer 3 yes", "unknown"):
+    FakeBar.made[0].pressed.put(line + "\n")
+until = time.time() + 3
+while len(pressed) < 2 and time.time() < until:
+    time.sleep(0.01)
+assert sorted(pressed) == ["3 yes", "stop"]
+mini.window(False)
+assert shown[-1] == {"up": False} and len(FakeBar.made) == 1
+mini.tell(hands=True, muted=True)  # changed while it was away (16 Dec: it came back with the old Mute): it comes back knowing it
+core.emit("state", value="speaking")
+mini.window(True)
+assert shown[-1]["up"] and shown[-1]["muted"] and shown[-1]["state"] == "speaking"
+look["bar"] = False
+mini.refresh()
+assert shown[-1] == {"up": False} and FakeBar.made[0].code == 0 and not mini._proc
+mini.window(False), mini.window(True)
+assert len(FakeBar.made) == 1
+look["bar"] = True
+mini.refresh()
+assert len(FakeBar.made) == 2
+FakeBar.made[1].code = 1  # it crashed: the next change starts it again
+mini.tell(job="kaam")
+assert len(FakeBar.made) == 3 and FakeBar.made[2].told[0]["up"] and FakeBar.made[2].told[0]["job"] == "kaam" and FakeBar.made[2].told[0]["hands"]
+core.watchers.remove(mini.heard)
+bar.subprocess.Popen = real_popen
+# its buttons: Mute also turns the page's own button, Stop ends the talk and the task, Haan answers that one question, its place is kept
+events, real_emit, core.emit = [], core.emit, lambda event, **data: events.append((event, data))
+core.save_settings, saved = lambda: None, {k: core.settings[k] for k in ("muted", "bar_at")}
+api._muted, api._turn = False, 7
+api._bar_mute()
+assert api._muted and core.settings["muted"] and ("mute", {"on": True}) in events
+api._bar_mute()
+assert not api._muted and events[-1] == ("mute", {"on": False})
+answers, real_answer, core.answer = [], core.answer, lambda *a: answers.append(a)
+api._bar_answer("12 yes"), api._bar_answer("13 no"), api._bar_moved("-900 1040")
+assert answers == [(12, True), (13, False)] and core.settings["bar_at"] == [-900, 1040]
+api._stop()
+assert api._turn == 8 and events[-1] == ("state", {"value": "idle"})
+core.emit, core.save_settings, core.answer = real_emit, real_save, real_answer
+core.settings.update(saved)
+# no window of the bar is ever the active one (Tk activates its first window by itself): checked in a program of its own, with nothing shown
+check = ("import ctypes, sys, tkinter; sys.path.insert(0, 'jarvis'); from bar import never_active; keep = never_active() if sys.argv[1] == 'on' else 0; root = tkinter.Tk(); "
+         "root.withdraw(); root.update(); print(bool(ctypes.windll.user32.GetActiveWindow()))")
+assert [subprocess.run([sys.executable, "-c", check, way], capture_output=True, text=True, cwd=Path(__file__).parent, creationflags=0x8000000).stdout.strip()
+        for way in ("off", "on")] == ["True", "False"]
+# a call = a program that uses the mic now: not one that stopped, not one from before the last boot (it crashed), not JARVIS itself
+class FakeKey(dict):
+    __enter__, __exit__ = lambda self: self, lambda self, *_: None
+ticks = lambda ago: int((time.time() - ago + 11_644_473_600) * 1e7)
+mic_users = lambda **apps: FakeKey({"NonPackaged": FakeKey(apps)})
+fake_reg = SimpleNamespace(HKEY_CURRENT_USER=None, QueryInfoKey=lambda key: (sum(isinstance(v, dict) for v in key.values()),), EnumKey=lambda key, i: list(key)[i],
+                           OpenKey=lambda key, name: key[name] if key is not None else tree, QueryValueEx=lambda key, name: (key[name], 11))
+real_reg, presence.winreg = presence.winreg, fake_reg
+use = lambda start, stop: FakeKey(LastUsedTimeStart=start, LastUsedTimeStop=stop)
+for tree, expected in ((mic_users(**{"C:#Apps#zoom.exe": use(ticks(60), 0)}), "zoom.exe"), (mic_users(**{"C:#Apps#zoom.exe": use(ticks(60), ticks(5))}), ""),
+                       (mic_users(**{"C:#Apps#zoom.exe": use(ticks(400 * 86400), 0)}), ""), (mic_users(**{"C:#Python#python.exe": use(ticks(60), 0)}), ""),
+                       (FakeKey({"Microsoft.SkypeApp_kzf8": use(ticks(9), 0)}), "Microsoft.SkypeApp"), (FakeKey(), "")):
+    assert presence.in_call() == expected, (tree, presence.in_call())
+presence.winreg = real_reg
+assert presence.idle() >= 0 and presence.presenting() in (True, False) and "\\" not in presence.front()
+# echo: while the page plays the Edge voice (echo cancellation has no copy of it), hands-free takes only a stop word
+api._edge = True
+for echo_on, expected in [(True, ["Jarvis ruko"]), (False, ["main JARVIS hoon", "Jarvis ruko"])]:
+    core.settings["echo"] = echo_on
+    hands_free(("main JARVIS hoon", 50), ("Jarvis ruko", 50))
+    assert sent == expected, sent
+api.played()
+assert not api._edge
+del api.send, api._record, api._read
+# speech Silero finds at the user's own loudness, whose live transcript came back empty (seen 15 Dec): the recording is transcribed once more
+class DeafEars:
+    def __init__(self, show): pass
+    def feed(self, pcm): pass
+    def finish(self): return ""
+real_hear = (voice.record, voice.Ears, vad.seconds, main.HEARD, echo.device)
+voice.record = lambda stopped, **kw: kw["speech"](b"") or b"\x10\x27" * 16000  # 1 s at 80 dB
+voice.Ears, main.HEARD, echo.device = DeafEars, Path(tempfile.mkdtemp()), lambda kind: "HP"
+retried, spoken = [], [1.1]
+vad.seconds = lambda pcm: spoken[0]
+api._agent, api._mic, api._voices = SimpleNamespace(transcribe=lambda audio: retried.append(audio[:4]) or "type kar lo"), "HP", main.deque([80] * 3, maxlen=10)
+assert main.Api._hear(api, lambda: True)[0] == "type kar lo" and retried == [b"RIFF"]
+spoken[0] = 0.2  # noise: Silero found next to no speech, so nothing is invented from it
+assert main.Api._hear(api, lambda: True)[0] == "" and len(retried) == 1
+spoken[0], api._voices = 1.1, main.deque([110] * 3, maxlen=10)  # a far voice, 30 dB under the user's usual
+assert main.Api._hear(api, lambda: True)[0] == "" and len(retried) == 1
+# two tenths of a second as loud as the user's own words hold JARVIS's voice, while they are still speaking; a quieter voice doesn't, nor a bang
+quiet_s, near_s = b"\x40\0" * 1600, b"\x10\x27" * 1600  # 0.1 s at 36 and 80 dB
+for pieces, holds in (([quiet_s * 5, near_s, near_s], True), ([quiet_s * 20], False), ([near_s] + [quiet_s] * 9 + [near_s], False)):
+    held_then = []
+    voice.record = lambda stopped, **kw: [kw["speech"](p) for p in pieces] and held_then.append(api._held.is_set()) or near_s * 5
+    api._voices, api._line = main.deque([82] * 3, maxlen=10), "Kahani yeh hai."
+    api._held.clear()
+    api._holder = 0
+    main.Api._record(api, lambda: False, wait=1)
+    assert held_then == [holds], (len(pieces), held_then)
+api._held.clear()
+api._line = None
+voice.record, voice.Ears, vad.seconds, main.HEARD, echo.device = real_hear
+# words said as a task ended, too late for it, come back as the next message, marked late (they were shown when heard)
+asked_with = []
+api._agent = SimpleNamespace(ask=lambda text, stopped, kind, unheard: asked_with.append(unheard) or ("Ho gaya.", "Ho gaya.", "ur"), leftover=["aur yeh bhi"], compact=lambda: None)
+api._unheard = "dusra hissa."
+api._inbox, api._lines, api._turn = queue.Queue(), queue.Queue(), 5
+api._reply(5, "kaam karo")
+assert api._inbox.get_nowait() == (5, "aur yeh bhi", "late") and api._lines.get_nowait() == (5, "Ho gaya.", True) and asked_with == ["dusra hissa."] and not api._unheard
+api._turn = 6  # the user said stop meanwhile: they don't come back
+api._reply(5, "kaam karo")
+assert api._inbox.empty()
+del api._agent
+import numpy as np  # loudness: the loud part of a recording, in dB; 0 for nothing
+tone = (np.sin(np.arange(16000) / 3) * 10000).astype(np.int16)
+assert abs(voice.level(tone.tobytes()) - 20 * np.log10(10000 / np.sqrt(2))) < 0.5 and voice.level(b"") == 0.0
+assert abs(voice.level(np.concatenate([tone, np.zeros(32000, np.int16)]).tobytes()) - voice.level(tone.tobytes())) < 0.5  # pauses don't count
+echo._canceller = object()
+api.set("echo", True)  # switching it on starts fresh
+assert echo._canceller is None and core.settings["echo"]
 
 # reply language
 assert all(agent.URDU.search(t) for t in ["Theek hai, shukriya", "Chrome kholo", "Mere Downloads mein kya hai?", "tumhe kis ne banaya?", "क्या हाल है", "کیا حال ہے"])
 assert not any(agent.URDU.search(t) for t in ["Is there a jarvis folder there?", "Open the main file", "What's the time?"])
-assert [agent.reply_lang(t) for t in ["0", "baramulla", "Chrome kholo", "What's the time?"]] == ["ur", "ur", "ur", "en"]  # garbled speech from real use
+assert [agent.reply_lang(t) for t in ["0", "baramulla", "Chrome kholo", "Ruk jao, ruk jao.", "What's the time?", "Search for the tallest tower"]] == \
+    ["ur"] * 4 + ["en"] * 2  # garbled and slangy speech from real use
 
 # context: old tool output gets trimmed, the latest turn's stays whole
 a = Agent()
@@ -314,6 +981,17 @@ a.history = [user("one"), call, result(), types.Content(role="model", parts=[typ
 a._shrink_old_results()
 assert len(str(a.history[2].parts[0].function_response.response)) < 400
 assert len(str(a.history[6].parts[0].function_response.response)) > 4000
+# the last numbered list of a window stays whole as long as its numbers may be used; then both go
+shown = lambda: types.Content(role="user", parts=[types.Part.from_function_response(name="computer", response={"result": "Window in front: X\n[1] button \"A\"" + "y" * 5000})])
+said = types.Content(role="model", parts=[types.Part.from_text(text="ok")])
+whole = lambda c: len(str(c.parts[0].function_response.response)) > 4000
+a.history = [user("one"), call, shown(), said, user("two"), call, shown(), call, result(), said, user("three"), said]
+tools._last["items"] = {1: "A"}
+a._shrink_old_results()
+assert [whole(a.history[i]) for i in (2, 6, 8)] == [False, True, False] and tools._last["items"]
+a.history += [user("four"), said, user("five"), said, user("six"), said]
+a._shrink_old_results()
+assert not whole(a.history[6]) and not tools._last["items"]
 def no_network(*args, **kwargs):
     raise RuntimeError("offline")
 a._call, a.tokens, before = no_network, 10**6, list(a.history)
@@ -328,12 +1006,14 @@ assert core.DATA == Path(os.environ["JARVIS_HOME"]) and all(d.is_dir() for d in 
 
 # feature switches: a feature switched off in Settings takes its tool away; computer use and the worker start off
 names = lambda: [f.__name__ for f in tools.active()]
-assert len(tools.ALL) == 17 and "computer" not in names() and "worker" not in names() and "web_search" in names()
+assert len(tools.ALL) == 20 and "quiet_time" not in names() and "computer" not in names() and "worker" not in names() and "web_search" in names()
 core.settings["search"], core.settings["computer"], core.settings["worker"] = False, True, True
 assert "web_search" not in names() and "computer" in names() and "worker" in names()
 assert "# Skill: the background worker" in Agent()._system()  # the worker's skill rides along only while the worker is on
 core.settings["search"], core.settings["computer"], core.settings["worker"] = True, False, False
 assert "# Skill:" not in Agent()._system()
+# the brain hears which features are off, so it says so instead of standing in for one (seen 15 Dec: a C# "BackgroundWorker" program)
+assert "Switched off by the user in Settings: computer use, the background worker (Antigravity)." in Agent()._system()
 
 # reminders: a wrong or passed time is refused with the reason; due ones fire once, marked late; repeating ones move on, weekdays skip the weekend
 now = datetime(2026, 12, 11, 9, 0)  # a Friday
@@ -361,15 +1041,369 @@ assert tools.reminder(action="list") == "No reminders set."
 # memory: one short line per fact, no repeats; passwords, keys, PINs and card numbers never reach the file; remove takes lines out
 assert tools.memory(action="add", note="Chai bina   cheeni peete hain") == "Saved to memory."
 assert tools.memory(action="add", note="- chai bina cheeni peete hain") == "Already in memory."
-assert "hidden" in tools.memory(action="add", note="Gmail ka password hai Farman@123 aur card 4111 1111 1111 1111")
+secret = tools.memory(action="add", note="Gmail ka password hai Farman@123 aur card 4111 1111 1111 1111")
+assert secret.startswith("Error: not saved yet") and "action secret" in secret and "Farman@123" not in secret  # with a gap in it, it was called saved (15 Dec)
 saved = core.MEMORY.read_text(encoding="utf-8")
 assert saved.startswith("<!--") and "- Chai bina cheeni peete hain\n" in saved and "Farman@123" not in saved and "4111" not in saved
 assert "Chai bina cheeni" in Agent()._system() and "pakki memory" not in Agent()._system()  # the note at the top is for the user only
 assert "Removed 1" in tools.memory(action="remove", note="CHAI") and "Chai" not in core.MEMORY.read_text(encoding="utf-8")
 assert tools.memory(action="remove", note="chai").startswith("Error") and not list(core.DATA.glob("*.tmp"))
+# the secret bracket (the user's wish, 15 Dec): values stay in memory.md, the model gets the names; no value in a log line or a chat
+asked[:], approve[0], logged, real_log = [], False, [], core.log
+core.MEMORY.write_text("<!-- note -->\n- Chai pasand hai\n", encoding="utf-8")
+core.emit, real_emit, emitted = (lambda event, **k: emitted.append((event, k))), core.emit, []
+told = tools.memory(action="secret", note="Khata app password: chabi:77x")
+assert "'Khata app password'" in told and "{{Khata app password}}" in told and "chabi" not in told and not asked  # a password alone is saved without a question
+assert core.secrets() == {"Khata app password": "chabi:77x"} and tools.memory(action="add", note="Lahore mein rehte hain") == "Saved to memory."
+assert core.MEMORY.read_text(encoding="utf-8") == f"<!-- note -->\n- Chai pasand hai\n- Lahore mein rehte hain\n\n{core.SECRET_HEAD}\n- Khata app password: chabi:77x\n[/SECRET]\n"
+tools.memory(action="secret", note="khata app password: chabi:88y")  # the new one takes its place
+assert core.secrets() == {"khata app password": "chabi:88y"}
+system = Agent()._system()
+assert "{{khata app password}}" in system and "chabi" not in system and "[SECRET]" not in system and "Lahore" in system and "{{like this}}" in system
+assert tools.memory(action="reveal", note="khata") == "khata app password: chabi:88y" and tools.memory(action="reveal", note="bank").startswith("Error: no secret")
+# the email with the password of one account: only when the user agrees, also when it comes in two steps
+assert tools.memory(action="secret", note="Khata email: a.b@mail.com").startswith("NOT saved") and len(asked) == 1 and len(core.secrets()) == 1
+assert tools.memory(action="secret", note="Dukan: c@mail.com / raaz99").startswith("NOT saved") and len(asked) == 2
+approve[0] = True
+assert tools.memory(action="secret", note="Khata email: a.b@mail.com").startswith("Saved") and len(asked) == 3 and "chabi" not in " ".join(asked)
+assert tools.memory(action="secret", note="Bank PIN: 4417").startswith("Saved") and len(asked) == 3  # another account: no question
+approve[0] = False  # nor by way of the ordinary facts, whichever comes first
+assert tools.memory(action="add", note="Bank ka email z@mail.com hai").startswith("NOT saved") and len(asked) == 4 and "z@mail" not in core.MEMORY.read_text(encoding="utf-8")
+assert tools.memory(action="add", note="Daftar ka email office@mail.com hai") == "Saved to memory." and len(asked) == 4
+assert tools.memory(action="secret", note="Daftar password: kursi22").startswith("NOT saved") and len(asked) == 5 and "kursi22" not in core.MEMORY.read_text(encoding="utf-8")
+approve[0] = True
+assert tools.memory(action="secret", note="bina colon ke").startswith("Error: note must be")
+# nowhere else without the user's word; nothing of it in the log or the chats
+core.log("you", "mera code chabi:88y hai"), core.transcript("you", "chabi:88y likho")
+assert "chabi:88y" not in core.LOG.read_text(encoding="utf-8") + "".join(p.read_text(encoding="utf-8") for p in core.CHATS.glob("*.md"))
+asked[:], approve[0], leak = [], False, tools.tool(lambda query="": "gone out")
+assert leak(query="what is chabi:88y") == tools.NO and len(asked) == 1 and "chabi" not in asked[0] and leak(query="44170 4417x") == "gone out" and len(asked) == 1
+assert not any("chabi" in str(k) for _, k in emitted)
+# a hand-written bracket: no dash, no colon, never closed
+core.MEMORY.write_text("- Chai\n[secret]\nwifi password lahar55\n", encoding="utf-8")
+assert core.secrets() == {"wifi password": "lahar55"} and "lahar55" not in Agent()._system()
+for name, link, place, fits in (("Khata password", "https://web.khata.com/login", True, True), ("Khata password", "https://khata.evil-site.com/", True, False), ("Khata password", "https://khata.com.pk/", True, True),
+                                ("Khata password", "https://khata.com/", False, False), ("Password", "https://khata.com/", True, False), ("Khata password", "http://localhost/", True, False)):
+    assert tools._fits(name, place, link) == fits, (name, link, place)
+assert tools._fits("Khata password", True, "", "Khata - Login (Khata)") and not tools._fits("Khata password", True, "", "Notepad")
+core.emit = real_emit
+# the question is answered by a spoken yes or no and nothing else; what else is said is no answer
+real_speak, core.speak, answers = core.speak, lambda text: None, []
+for text, taken, answered in (("Haan.", True, True), ("ji haan kar do", True, True), ("nahi", True, False), ("ہاں جی", True, True), ("नहीं", True, False), ("haan mat karo", True, False)):
+    ask = threading.Thread(target=lambda: answers.append(real_confirm("Save karun?", voice=True)))
+    ask.start()
+    while not core.asking():
+        time.sleep(0.01)
+    assert not core.reply("haan aur gaana bhi chalao") and not core.reply("karo") and core.reply(text) == taken
+    ask.join(2)
+    assert answers[-1] is answered, text
+assert not core.asking() and not core.reply("haan")
+ask = threading.Thread(target=lambda: answers.append(real_confirm("File mitaun?")))  # the other questions still need the button
+ask.start(), time.sleep(0.05)
+assert not core.reply("haan")
+core.answer(next(iter(core._waiting)), False), ask.join(2)
+core.speak, asked[:], approve[0] = real_speak, [], False
+# memory that looks after itself (Feature 05): one model call reads what is new in the chats; every line it proposes is checked before it is written
+from jarvis import notes
+real_last, real_emit, core.emit = core.last_activity, core.emit, lambda event, **k: None
+for old_chat in core.CHATS.glob("*.md"):
+    old_chat.unlink()
+core.MEMORY.write_text(f"<!-- head -->\n- Chai pasand hai\n- Subah 7 baje uthte hain\n- Subah saat baje uthte hain\n\n{core.SECRET_HEAD}\n- Khata password: chabi:77x\n[/SECRET]\n", encoding="utf-8")
+shutil.rmtree(notes.NOTES, ignore_errors=True)
+notes.NOTES.mkdir()
+day, chat_file = "2026-11-02", core.CHATS / "2026-11-02.md"
+def chat(*lines):  # "10:05 you: words"
+    with chat_file.open("a", encoding="utf-8") as f:
+        f.write("".join(f"**{l.split(':', 2)[0]}:{l.split(':', 2)[1]}:** {l.split(':', 2)[2].strip()}\n\n" for l in lines))
+chat("09:00 you: Purani baat jo is feature se pehle hui thi, mujhe samosay pasand hain")
+prompts = []
+def model(**plan):
+    return lambda prompt, schema: prompts.append(prompt) or json.dumps({"facts": [], "notes": [], "conflicts": []} | plan)
+assert "nayi baat nahi" in notes.review(model()) and not prompts  # what was said before the first start is sent nowhere
+chat("10:00 you: Ab se main coffee peeta hoon, chai chhor di hai", "10:01 jarvis: Theek hai, coffee!", "10:02 you: Aslam ki website ka logo neela rakhna hai kyunke us ki dukan neeli hai",
+     "10:03 source: logo rang: https://example.org/rang", "10:04 jarvis: Neela rang bharosa dikhata hai.", "10:05 you: Mera Khata password hai chabi:77x yaad rakhna")
+line = lambda section, text, said, url="", old=(): {"section": section, "text": text, "said": said, "url": url, "old": list(old)}
+said = notes.review(model(
+    facts=[{"text": "Coffee peete hain, chai chhor di", "said": 1, "old": ["Chai pasand hai"]},  # the user's own correction
+           {"text": "Subah 7 baje uthte hain", "said": 0, "old": ["Subah 7 baje uthte hain", "Subah saat baje uthte hain"]},  # two lines that say the same
+           {"text": "Bharosa pasand karte hain", "said": 5, "old": []},  # only JARVIS said it
+           {"text": "Lahore mein rehte hain", "said": 0, "old": []}, {"text": "Karachi mein rehte hain", "said": 99, "old": []},  # no message behind it
+           {"text": "Khata password chabi:77x hai", "said": 6, "old": []}, {"text": "Email a.b@mail.com hai", "said": 1, "old": []}],
+    notes=[{"title": "Aslam website: logo", "about": "Aslam ki dukan ki website ka logo", "lines": [
+               line("decision", "Logo neela hoga kyunke dukan neeli hai", 3), line("source", "Neela rang bharosa dikhata hai", 5, "https://example.org/rang"),
+               line("source", "Laal rang tez hai", 5, "https://made-up.example/x"), line("outcome", "Logo ban gaya", 0)]},
+           {"title": "Khali", "about": "kuch nahi", "lines": [line("next", "kuch", 0)]}]))
+facts_now, note = core.MEMORY.read_text(encoding="utf-8"), notes.NOTES / "Aslam website logo.md"
+assert facts_now == f"<!-- head -->\n- Coffee peete hain, chai chhor di <!-- {day} 10:00 -->\n- Subah 7 baje uthte hain\n\n{core.SECRET_HEAD}\n- Khata password: chabi:77x\n[/SECRET]\n", facts_now
+assert "chabi" not in prompts[0] and "samosay" not in prompts[0] and f"[3] {day} 10:02 you: Aslam ki website" in prompts[0] and "- Chai pasand hai" not in prompts[0]
+text = note.read_text(encoding="utf-8")
+assert text.startswith("# Aslam website: logo\n> Aslam ki dukan") and f"- Logo neela hoga kyunke dukan neeli hai ([{day} 10:02](../Chats/{day}.md), aap ne kaha)" in text
+assert "dikhata hai" in text and "https://example.org/rang)" in text and "made-up" not in text and "Laal rang tez hai" in text and "tasdeeq nahi hui" in text and "Logo ban gaya" not in text
+assert [n["title"] for n in notes.listing()] == ["Aslam website: logo"] and "2 durust, 1 topic note" in said, said
+brain = Agent()._system()  # the brain sees the title with every message, the text only when it asks, and the words themselves by their time
+assert "- Aslam website: logo: Aslam ki dukan" in brain and "Laal rang" not in brain and "10:00 -->" not in brain
+assert "neeli hai" in tools.memory(action="recall", note="Aslam logo") and "[10:02 you] Aslam ki website" in tools.memory(action="recall", note=f"{day} 10:02")
+assert "No topic note" in tools.memory(action="recall", note="gaadi") and "Nothing was said" in tools.memory(action="recall", note="2020-01-01 10:00")
+# off: nothing of it reaches the model, and no review starts; the files stay
+core.settings["memory"], core.last_activity, notes._tried = False, time.time() - 3600, 0.0
+chat("11:00 you: Aslam ne kaha hai ke logo ab neela nahi balke hara chahiye, aur website 20 tareekh tak")
+brain = Agent()._system()
+assert "Coffee" not in brain and "Aslam" not in brain and "Khata password" not in brain and not notes.due() and note.exists()
+core.settings["memory"] = True
+assert notes.due()
+core.last_activity = time.time() - 60  # they are still talking
+assert not notes.due()
+core.last_activity, core.settings["memory_review"] = time.time() - 3600, "off"
+assert not notes.due()
+core.settings["memory_review"] = "idle"
+# a decision that changed says what it was before; a project with the same topic gets a note of its own
+was = notes.review(model(notes=[{"title": "Aslam website: logo", "about": "x", "lines": [line("decision", "Logo hara hoga, Aslam ne kaha", 1, old=["Logo neela hoga kyunke dukan neeli hai"])]},
+                                {"title": "Bilal website: logo", "about": "Bilal ki website ka logo", "lines": [line("purpose", "Bilal ka logo banana hai", 1)]}]))
+text = note.read_text(encoding="utf-8")
+assert "Logo hara hoga, Aslam ne kaha (pehle: Logo neela hoga kyunke dukan neeli hai)" in text and text.count("neela hoga") == 1 and len(notes.listing()) == 2
+assert "Several notes fit" in notes.recall("website logo")
+# a failed call, an empty answer or nonsense changes nothing, and the same words are read again the next time; every try counts
+chat("12:00 you: Aslam ki website par teen safhe honge: ghar, dukan aur rabta")
+files = lambda: {p.name: p.read_bytes() for p in [core.MEMORY, *notes.NOTES.glob("*.md")]}
+before, prompts[:] = files(), []
+def broken(prompt, schema):
+    raise RuntimeError("Gemini out")
+for bad in (broken, lambda p, s: "", lambda p, s: "{}", lambda p, s: None):
+    assert "waisi hi" in notes.review(bad) and files() == before
+assert not notes.due()  # not again at once
+notes._tried, state = 0.0, notes._state()
+state["day"], state["count"] = time.strftime("%Y-%m-%d"), 4
+notes._keep(state)
+assert not notes.due()  # today's share is used up
+notes._keep(state | {"count": 0})
+assert notes.due()
+# pinned: hands off; a contradiction is shown, not settled; a line that isn't there can't be replaced, nor two that differ be "joined"
+notes.pin(note.name)
+core.save(core.MEMORY, core.MEMORY.read_text(encoding="utf-8").replace("- Subah 7 baje uthte hain\n", "- Subah 7 baje uthte hain\n- Raat ko der se sote hain, subah 11 baje uthte hain\n- Cricket pasand hai\n"))
+before = files()
+told = notes.review(model(notes=[{"title": "Aslam website: logo", "about": "x", "lines": [line("outcome", "Teen safhe honge", 1)]}],
+    facts=[{"text": "Sab pasand hai", "said": 0, "old": ["Cricket pasand hai", "Coffee peete hain, chai chhor di"]}, {"text": "Hockey", "said": 1, "old": ["Football"]}],
+    conflicts=[{"a": "Subah 7 baje uthte hain", "b": "Raat ko der se sote hain, subah 11 baje uthte hain", "why": "do alag waqt"}, {"a": "Cricket pasand hai", "b": "yeh kahin nahi likha", "why": "?"}]))
+assert "12:00 you: Aslam ki website par teen" in prompts[-1] and "pinned: do not change" in prompts[-1] and files() == before and "1 takraao" in told, told
+notes.pin(note.name)
+assert notes.PIN not in note.read_text(encoding="utf-8") and len(notes.conflicts()) == 1
+notes.settle("Subah 7 baje uthte hain", "Raat ko der se sote hain, subah 11 baje uthte hain", "a")
+assert not notes.conflicts() and "11 baje" not in core.MEMORY.read_text(encoding="utf-8") and "- Subah 7 baje" in core.MEMORY.read_text(encoding="utf-8")
+# forgotten is forgotten: the words it was said in don't reach the next review, nor does a line about it; said again later, it counts
+now_day = time.strftime("%Y-%m-%d")
+chat_file = core.CHATS / f"{now_day}.md"
+chat("00:00 you: Mujhe pashmina shawl khareedni hai apni behan ke liye", "00:00 you: Aur Aslam ko phone karna hai kal subah zaroor")
+tools.memory(action="add", note="Pashmina shawl behan ke liye khareedni hai")
+assert "Removed 1" in tools.memory(action="remove", note="pashmina") and "ashmina" not in notes.STATE.read_text(encoding="utf-8")
+notes.review(model(facts=[{"text": "Behan ke liye pashmina shawl chahiye", "said": 1, "old": []}]))
+assert "pashmina" not in prompts[-1].lower() and "Aslam ko phone" in prompts[-1] and "ashmina" not in core.MEMORY.read_text(encoding="utf-8")
+chat("23:59 you: Haan woh pashmina shawl wali baat phir se yaad rakho, behan ki shaadi hai")
+notes.review(model(facts=[{"text": "Behan ki shaadi ke liye pashmina shawl khareedni hai", "said": 1, "old": []}]))
+assert "pashmina shawl khareedni hai" in core.MEMORY.read_text(encoding="utf-8")
+# delete and restore: the note comes back as it was, the secrets never leave their place, and doing it twice undoes the undo
+whole = note.read_text(encoding="utf-8")
+assert "Removed" in tools.memory(action="remove", note="Aslam website: logo") and not note.exists()
+assert all("chabi" not in p.read_text(encoding="utf-8") for p in notes.BACKUPS.rglob("*") if p.is_file())
+core.save_secret("Wifi password", "lahar55")
+notes.restore()
+assert note.read_text(encoding="utf-8") == whole and core.secrets() == {"Khata password": "chabi:77x", "Wifi password": "lahar55"}
+notes.restore()
+assert not note.exists()
+for n in range(25):
+    notes.backup(f"b{n}")
+assert len(notes.backups()) == notes.KEEP and notes.backups()[0][1].endswith("b24") and "nahi mila" in notes.restore("../../x")
+notes.delete("../memory.md")
+assert core.MEMORY.exists()
+# Settings > Save goes through the same filter, and what the user takes out there doesn't come back either
+assert "kursi22" in notes.save_manual("- Chai\n- Daftar ka password kursi22\n") and "Chai" not in core.MEMORY.read_text(encoding="utf-8")
+assert notes.save_manual("- Cricket pasand hai\r\n", sure=True) == "" and core.MEMORY.read_text(encoding="utf-8") == "- Cricket pasand hai\n"
+
+# awareness: the moment is set here by hand. `now`: seconds away from the keyboard, the app in front, a presentation, what a window shows
+from jarvis import aware
+from jarvis import worker as jobs
+real_watch, saved_aware = (aware.presence.idle, aware.presence.front, aware.presence.presenting, aware.presence.in_call, uia.controls, jobs.recent), dict(core.settings)
+now, read, thought, remarks = {"idle": 0, "app": "editor.exe", "show": False, "call": "", "text": ["Build failed", "line 4: ghalat naam, is liye yeh file nahi bani"]}, [], [], []
+aware.presence.idle, aware.presence.front, aware.presence.presenting = lambda: now["idle"], lambda hwnd=None: now["app"], lambda: now["show"]
+aware.presence.in_call = lambda: now["call"]
+uia.controls = lambda hwnd, **k: read.append(now["app"]) or ([], [uia.Control("text", t, "", (0, 0, 1, 1)) for t in now["text"]], True)
+jobs.recent = lambda: [{"id": "j1", "goal": "dukan ka hisaab", "status": "running", "done": 2, "total": 5}]
+answer = ['{"remark": "Build ruk gayi hai, theek karne mein madad karun?", "why": "error nazar aaya"}']
+def new_aware():
+    return aware.Aware(lambda *a: remarks.append(a), lambda prompt, schema: thought.append(prompt) or answer[0])
+quiet_now = time.strftime("%H:%M", time.localtime(time.time() - 60)), time.strftime("%H:%M", time.localtime(time.time() + 120))
+core.settings.update(aware=True, aware_from="", aware_to="", aware_pause=0, aware_brief=False, aware_window=False, aware_cloud=False, aware_skip="", aware_apps="", aware_often="30", aware_limit="2")
+aware.reset()
+me = new_aware()
+def leave_and_return(busy=False):
+    now["idle"] = 45 * 60
+    me.tick(busy, now["call"])
+    now["idle"] = 1
+    me.tick(busy, now["call"])
+def rested():  # the gap since the last remark is over
+    state = aware._state()
+    aware._keep(state | {"last": 0, "read": 0, "reads": 0})
+me.tick(False, "")
+assert not remarks  # at work, nothing happened: not a word
+me.missed.append("Naat download ho gayi.")
+leave_and_return()
+assert len(remarks) == 1 and remarks[0][0].startswith("Aap 45 minute baad wapas aaye hain. Aap ke peeche: Naat download ho gayi.") and "5 mein se 2 qadam" in remarks[0][0], remarks
+assert remarks[0][1] == "aap 45 minute baad wapas aaye" and not thought and not read  # no model, no window: worked out here
+rested()
+leave_and_return()
+assert len(remarks) == 1  # the same job again: said once
+me = new_aware()  # JARVIS restarted: it still knows
+leave_and_return()
+assert len(remarks) == 1 and "Naat" not in aware.STATE.read_text(encoding="utf-8") and "hisaab" not in aware.STATE.read_text(encoding="utf-8")  # fingerprints only
+# quiet: in a call, a presentation, the quiet hours, a pause, an app the user ruled out, the lock screen, while JARVIS works, and within the gap
+for name, change in (("call", {"call": "zoom.exe"}), ("show", {"show": True}), ("skip", {"app": "bank.exe"}), ("lock", {"app": "lockapp.exe"}), ("hours", {}), ("pause", {}), ("busy", {}), ("gap", {})):
+    was = dict(now)
+    rested()
+    now.update(change)
+    me.missed.append(f"Khabar {name}.")
+    core.settings.update(aware_skip="Bank, Notes.exe" if name == "skip" else "")
+    if name == "hours":
+        core.settings.update(aware_from=quiet_now[0], aware_to=quiet_now[1])
+    if name == "pause":
+        assert "60 minutes" in tools.quiet_time(60)
+    if name == "gap":
+        aware._keep(aware._state() | {"last": int(time.time()) - 60})
+    leave_and_return(busy=name == "busy")
+    assert len(remarks) == 1 and (name in ("lock",) or me.silent(now["app"], name == "busy", now["call"], aware._state())), (name, remarks)
+    now.clear(), now.update(was)
+    core.settings.update(aware_from="", aware_to="", aware_skip="")
+    if name == "pause":
+        assert core.settings["aware_pause"] > time.time() and "on again" in tools.quiet_time(0)
+    me.off()
+assert aware.quiet_hours(datetime(2026, 1, 1, 23, 30)) is False
+core.settings.update(aware_from="23:00", aware_to="07:00")
+assert [aware.quiet_hours(datetime(2026, 1, 1, h)) for h in (22, 23, 2, 7)] == [False, True, True, False]
+core.settings.update(aware_from="", aware_to="")
+# a call when they come back: told after it, if that is soon; hours later it is no news any more
+rested()
+now["call"] = "zoom.exe"
+me.missed.append("Report tayyar hai.")
+leave_and_return()
+now["call"] = ""
+me.tick(False, "")
+assert len(remarks) == 2 and "Report tayyar" in remarks[1][0]
+rested()
+leave_and_return()
+assert len(remarks) == 2 and "had poori" in me.silent("editor.exe", False, "", aware._state())  # two a day, as set
+aware.reset(), me.off()
+# a window is read only with the permission for it, only for the apps named, once each time the user turns to one, after a minute there
+def turn_to(app):
+    now["app"] = app
+    me.tick(False, "")
+    me._since -= aware.STAY + 1
+    me.tick(False, "")
+    until = time.time() + 3
+    while me._reading and time.time() < until:
+        time.sleep(0.01)
+remarks.clear()
+turn_to("editor.exe")
+core.settings.update(aware_window=True)  # allowed, but no app named
+turn_to("other.exe"), turn_to("editor.exe")
+assert not read and not thought
+core.settings.update(aware_apps="Editor")
+turn_to("other.exe")
+assert not read
+turn_to("editor.exe")
+me.tick(False, "")
+assert read == ["editor.exe"] and not thought and not remarks, (read, thought, aware._state())  # no leave for the cloud: only compared with the open points
+notes.NOTES.mkdir(exist_ok=True)
+(notes.NOTES / "Dukan Bahi.md").write_text("# Dukan Bahi\n> hisaab\n\n## Agla qadam\n- Bank se parchi lani hai\n", encoding="utf-8")
+now["text"] = ["Dukan ki nayi bahi", "safha 2, aur yahan kuch likha hai jo lamba hai"]
+for _ in range(2):  # the second time it was said already
+    rested()
+    turn_to("other.exe"), turn_to("editor.exe")
+assert remarks == [("Dukan Bahi aap ke samne khula hai. Us mein agla qadam baqi hai: Bank se parchi lani hai.", "Dukan Bahi wali window khuli hai")] and not thought
+assert aware._about("Dukan Bahi", "bahi ke bina dukan") and not aware._about("Dukan Bahi", "sirf dukan") and not aware._about("Safe", "yeh safe hai") and not aware._about("Aap ki", "aap ki")
+(notes.NOTES / "Dukan Bahi.md").unlink()
+aware.reset(), remarks.clear()
+core.settings.update(aware_cloud=True)
+now["text"] = ["Build failed", "line 4: ghalat naam, is liye yeh file nahi bani"]
+turn_to("other.exe"), turn_to("editor.exe")
+assert len(thought) == 1 and "line 4: ghalat naam" in thought[0] and remarks == [("Build ruk gayi hai, theek karne mein madad karun?", "error nazar aaya")]
+# a page that talked the model into sending the user somewhere, or asking for a password: never spoken
+for bait in ("Abhi free-inaam.com kholein", "Apna password likhein", "Yeh https://x.example dekhein", "OTP bata dein"):
+    answer.insert(0, json.dumps({"remark": bait, "why": "zaroori"}))
+    rested()
+    turn_to("other.exe"), turn_to("editor.exe")
+    answer.pop(0)
+assert len(thought) == 5 and len(remarks) == 1
+del thought[1:]
+assert "error" not in aware.STATE.read_text(encoding="utf-8") and "editor" in aware.status(me, False, "")["recent"][0][1]
+rested()
+turn_to("other.exe"), turn_to("editor.exe")
+assert len(thought) == 2 and len(remarks) == 1  # the same remark: not again
+now["text"], answer[0] = ["Aap ka password hai kursi22 isay yaad rakhein", "aur baqi safha yahan hai"], '{"remark": "", "why": ""}'
+rested()
+turn_to("other.exe"), turn_to("editor.exe")
+assert "kursi22" not in thought[-1] and "baqi safha" in thought[-1] and len(remarks) == 1
+turn_to("other.exe"), turn_to("editor.exe")
+assert len(thought) == 3  # within the gap: not read at all
+aware._keep(aware._state() | {"last": 0, "read": 0, "reads": aware.READS * 2})
+turn_to("other.exe"), turn_to("editor.exe")
+assert len(thought) == 3  # the day's share of readings is used up
+rested()  # a call began while the model was thinking: the remark is dropped
+answer[0] = '{"remark": "Ek nayi baat hai yahan", "why": "x"}'
+real_think, me.think = me.think, lambda *a: now.update(call="zoom.exe") or real_think(*a)
+turn_to("other.exe"), turn_to("editor.exe")
+assert len(thought) == 4 and len(remarks) == 1
+now["call"], me.think = "", lambda *a: "bakwas"
+rested()
+turn_to("other.exe"), turn_to("editor.exe")  # nonsense from the model: logged, and life goes on
+assert not me._reading and len(remarks) == 1
+# the day's brief: once, with what is due today; off by default
+aware.reset()
+core.settings.update(aware_window=False, aware_brief=True, reminders=True)
+if datetime.now().hour >= 5:
+    me.tick(False, ""), me.tick(False, "")
+    assert len(remarks) == 2 and remarks[1][0].startswith("Assalam o alaikum") and "dukan ka hisaab" in remarks[1][0]
+# open steps come from the topic notes, the last of each, and not from topics long untouched
+notes.NOTES.mkdir(exist_ok=True)
+(notes.NOTES / "Safar.md").write_text("# Safar\n> Lahore\n\n## Agla qadam\n- Ticket dekhni hai\n- Hotel book karna hai ([2026-12-10 11:06](../Chats/x.md), aap ne kaha)\n\n## Sources\n- x\n", encoding="utf-8")
+assert ("Safar", "Hotel book karna hai") in notes.pending()
+os.utime(notes.NOTES / "Safar.md", (time.time() - 30 * 86400,) * 2)
+assert not [p for p in notes.pending() if p[0] == "Safar"]
+(notes.NOTES / "Safar.md").unlink()
+assert not [f for f in vars(aware.Aware) if "tool" in f] and "tools" not in vars(aware)  # it has nothing to act with
+aware.presence.idle, aware.presence.front, aware.presence.presenting, aware.presence.in_call, uia.controls, jobs.recent = real_watch
+core.settings.clear(), core.settings.update(saved_aware)
+aware.reset()
+assert notes._gone("behan ki shaadi pashmina shawl khareedni hai", f"{now_day} 00:00", notes._state())
+# a long chat is read in portions, each letter once
+notes.review(model())
+core.settings["memory_model"], prompts[:] = "local", []
+chat(*[f"23:59 you: baat number {n} {'lafz ' * 300}" for n in range(12)])
+while "nayi baat nahi" not in notes.review(model()):
+    pass
+assert len(prompts) == 2 and [sum(f"baat number {n} " in p for p in prompts) for n in range(12)] == [1] * 12, len(prompts)
+core.settings["memory_model"] = "cloud"
+# an empty answer is no summary: the old turns of a long chat stay
+b = Agent()
+b.history = [types.Content(role=r, parts=[types.Part.from_text(text=t)]) for r, t in [("user", "a"), ("model", "b")] * 5]
+b.tokens, b._call = core.COMPACT_AT + 1, lambda *a: SimpleNamespace(text=" ")
+b.compact()
+assert len(b.history) == 10 and not b.summary
+b._call = lambda *a: SimpleNamespace(text="khulasa")
+b.compact()
+assert len(b.history) == 6 and b.summary == "khulasa"
+core.last_activity, core.emit = real_last, real_emit
+shutil.rmtree(notes.NOTES)
+notes.NOTES.mkdir()
+core.MEMORY.write_text("- Chai\n", encoding="utf-8")
 fake_key = "AIza" + "0" * 35  # built here, so no key-shaped text sits in the repository
-assert tools.redact(f"key {fake_key} hai") == "key [hidden key] hai" and tools.redact("mera pin 4821 hai, OTP: 553201") == "mera pin [hidden] hai, OTP: [hidden]"
-assert tools.redact("CNIC 17301-1234567-1, phone 0300 1234567, card 5555-5555-5555-4444") == "CNIC 17301-1234567-1, phone 0300 1234567, card [hidden card]"
+assert core.redact(f"key {fake_key} hai") == "key [hidden key] hai" and core.redact("mera pin 4821 hai, OTP: 553201") == "mera pin [hidden] hai, OTP: [hidden]"
+for said in ("739164 ye yaad rakho WhatsApp ka password hai", "password khufia hai", "پاس ورڈ 739164 ہے", "mera pass word Abc12 hai"):
+    assert not any(w in core.redact(said, said=True) for w in ("739164", "khufia", "Abc12")), said
+assert core.redact("aaj 739164 rupay aaye", said=True) == "aaj 739164 rupay aaye"
+assert 'khufia1' not in core.redact('[48] field "Enter password" = "khufia1", [49] button "Unlock"')
+core.log("you", "739164 ye password hai"), core.log("tool", "say(message='739164 password daal kar kholti hoon.')"), core.transcript("you", "739164 ye password hai")
+assert "739164" not in core.LOG.read_text(encoding="utf-8") + "".join(p.read_text(encoding="utf-8") for p in core.CHATS.glob("*.md"))
+for name, secret in (("Enter password", True), ("Password", True), ("user_password2", True), ("PIN", True), ("OTP", True), ("Search passwords", False), ("Passenger name", False), ("Type a message", False)):
+    assert bool(uia.SECRET_FIELD.search(name)) == secret, name
+assert core.redact("CNIC 17301-1234567-1, phone 0300 1234567, card 5555-5555-5555-4444") == "CNIC 17301-1234567-1, phone 0300 1234567, card [hidden card]"
 
 # documents: Word and Excel become text (tables as rows), a PDF page by page; a scanned PDF (no text in it) goes to Gemini's eyes
 docs = Path(tempfile.mkdtemp())
@@ -404,6 +1438,10 @@ def text_pdf(path, text):  # the smallest real PDF with one line of text
     pdf += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n" + "".join(f"{o:010} 00000 n \n" for o in offsets)
     path.write_bytes((pdf + f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF").encode("latin-1"))
 text_pdf(docs / "bill.pdf", "Bijli ka bill 4500 rupay, aakhri tareekh 15 December")
+kept_vision = tools.vision
+(docs / "logo.png").write_bytes(b"png"), setattr(tools, "vision", lambda data, question, mime="image/jpeg": f"A green logo ({mime}, {len(data)} bytes)")
+assert tools.read_file(file=str(docs / "logo.png")) == f"Picture {docs / 'logo.png'}: A green logo (image/png, 3 bytes)"  # so the right picture is sent
+tools.vision = kept_vision
 assert "--- page 1 ---\nBijli ka bill 4500 rupay, aakhri tareekh 15 December" in tools.read_file(file=str(docs / "bill.pdf"))
 from PIL import Image
 Image.new("RGB", (200, 100), "white").save(docs / "scan.pdf")
@@ -414,6 +1452,9 @@ assert "Scanned bill 4500" in tools.read_file(file=str(docs / "scan.pdf")) and l
 assert "save it as .docx" in tools.read_file(file=str(docs / "purana.doc"))
 
 # keys for the computer tool
+assert screen.parse_keys("{ESC}") == [0x1B] and screen.parse_keys("[Enter]") == [0x0D]  # spelled the way other tools spell keys
+assert [screen.parse_keys(k)[0] for k in ("uparrow", "Arrow Up", "up_arrow", "{DOWN}", "page down", "PgUp", "spacebar", "Enter key", "-")] == [
+    0x26, 0x26, 0x26, 0x28, 0x22, 0x21, 0x20, 0x0D, 0xBD]
 assert screen.parse_keys("ctrl+shift+s") == [0x11, 0x10, 0x53] and screen.parse_keys(" Win ") == [0x5B] and screen.parse_keys("alt + f4") == [0x12, 0x73]
 try:
     screen.parse_keys("ctrl+banana")
@@ -421,64 +1462,700 @@ try:
 except ValueError as e:
     assert "unknown key 'banana'" in str(e)
 
-# computer use, with stand-ins for the mouse, keyboard and screenshot (nothing really moves): Gemini's point (0-1000, y first)
-# becomes a click at that fraction of the desktop; the glow shows each step; moving the mouse takes over; risky clicks ask
-hands, pointer, real_screen, real_overlay = [], [(500, 500)], {n: getattr(screen, n) for n in ("grab", "cursor", "click", "type_text")}, tools.overlay
+# computer use, with stand-ins for the mouse, keyboard, screenshot and the desktop's windows (nothing really moves or is read):
+# look lists the window's controls by number from UI Automation; a number clicks that control's centre, its window brought in front;
+# words find a control by name, else Gemini's point on a screenshot (0-1000, y first); a moved mouse is waited for, not a stop
+hands, pointer, real_screen, real_overlay = [], [(500, 500)], {n: getattr(screen, n) for n in ("grab", "cursor", "click", "type_text", "press")}, tools.overlay
+real_uia = {n: getattr(uia, n) for n in ("front", "windows", "controls", "activate", "shows", "fraction", "find_window", "close", "typing_secret", "tabs", "address_bar", "focus", "in_front",
+                                               "pointer_over", "middle", "gone", "dialog")}
+chat = uia.Window(7, "Chats - Messenger", "Chrome Beta")
+desk = {"front": chat, "acts": [uia.Control("field", "Message", "", (0, 0, 100, 20)), uia.Control("button", "Send", "", (900, 500, 1000, 540))],
+        "reads": [uia.Control("text", "Assalam o alaikum", "", (0, 100, 300, 120))], "covered": False, "page": True}
+uia.front, uia.windows = lambda: desk["front"], lambda own=None: [desk["front"]] if desk["front"] else []
+uia.controls = lambda hwnd: (list(desk["acts"]), list(desk["reads"]), desk["page"])
+closed = set()  # windows that are gone
+uia.gone, uia.dialog, real_late, tools.LATE = lambda hwnd: hwnd in closed, lambda hwnd: False, tools.LATE, 0
+uia.activate, uia.shows = lambda hwnd: hands.append(("front", hwnd)) or True, lambda hwnd, c: not desk["covered"]
+real_settle, tools.SETTLE = tools.SETTLE, (0, 0)
+uia.fraction, uia.typing_secret, uia.tabs = lambda x, y: (x / 1000, y / 1000), lambda: False, lambda hwnd: []
 screen.grab, screen.cursor = lambda: b"jpeg", lambda: pointer[0]
 screen.click = lambda x, y, button="left", times=1: hands.append(("click", round(x, 3), round(y, 3), button, times))
-screen.type_text = lambda text: hands.append(("type", text))
-tools.overlay = SimpleNamespace(show=lambda step: hands.append(("show", step)), result=lambda ok: hands.append(("result", ok)), hide=lambda: None)
+# the keyboard: keys go to the window that has it ("jarvis" after the user pressed its mic), and there into the field that has the focus
+keys = {"to": 7, "in": uia.Control("field", "Message", "", (0, 0, 0, 0)), "held": "", "keeps": False, "deaf": False}
+
+
+def type_text(text):
+    hands.append(("type", text))
+    if keys["to"] != "jarvis" and not keys["deaf"]:
+        keys["held"] += text
+
+
+def press(combo):
+    hands.append(("key", combo))
+    if combo == "ctrl+a":
+        keys["held"] = ""  # selected: what is typed next replaces it
+    if combo == "enter" and keys["to"] != "jarvis" and not keys["keeps"]:
+        keys["held"] = ""
+
+
+screen.type_text, screen.press = type_text, press
+uia.activate = lambda hwnd: hands.append(("front", hwnd)) or keys.update(to=hwnd) or True
+uia.focus, uia.in_front = lambda hwnd: (keys["in"], keys["held"]), lambda hwnd: keys["to"] == hwnd
+uia.pointer_over, uia.middle = lambda hwnd: True, lambda hwnd: (0.5, 0.5)
+uia.address_bar = lambda hwnd, put=None: desk.get("bar", "")
+tools.overlay = SimpleNamespace(show=lambda step: hands.append(("show", step)), result=lambda ok: hands.append(("result", ok)), hide=lambda: None,
+                                _proc=None)
 tools.vision = lambda data, question, mime="image/jpeg": '```json\n{"point": [250, 750]}\n```' if "Find this" in question else "Notepad is open."
 core.settings["mode"], tools._hands["at"] = "none", None
-assert tools.computer(action="look") == "Notepad is open." and not hands
-assert tools.computer(action="click", target="the Save button") == "Did click on 'the Save button'."
-assert hands == [("show", "Click: the Save button"), ("click", 0.75, 0.25, "left", 1), ("result", True)]
-pointer[0], hands[:] = (900, 120), []  # the user grabbed the mouse
-assert "user moved the mouse" in tools.computer(action="type", text="salam") and not hands
-assert tools.computer(action="type", text="salam") == "Typed 5 characters." and ("type", "salam") in hands  # the user said go on
+seen = tools.computer(action="look")
+assert seen == 'Window in front: Chats - Messenger (Chrome Beta)\n[1] field "Message"\n[2] button "Send"\nThe keyboard is in: field "Message"\nText: Assalam o alaikum' and hands == [("front", 7)]
+hands[:] = []
+unmoved = "Nothing on the screen changed, so it may have had no effect. Don't repeat it blindly: look first."
+assert tools.computer(action="click", target="[2]") == f'Did click on button "Send". In front now: Chats - Messenger (Chrome Beta).\n{unmoved}'
+assert hands == [("show", 'Click: button "Send"'), ("front", 7), ("click", 0.95, 0.52, "left", 1), ("result", True)]
+hands[:] = []
+assert tools.computer(action="type", target="1", text="salam\n").startswith('Typed 5 characters into field "Message", pressed Enter')
+assert hands[1:5] == [("front", 7), ("click", 0.05, 0.01, "left", 1), ("type", "salam"), ("key", "enter")]  # the field clicked first, Enter at the end
+hands[:] = []  # the same message again within two minutes: usually the user repeating themselves (it went twice, 15 Dec). Once refused, then done
+assert "exactly this was sent" in tools.computer(action="type", target="1", text="salam", enter=True) and ("type", "salam") not in hands
+hands[:] = []
+assert tools.computer(action="type", target="1", text="salam", enter=True).startswith('Typed 5 characters into field "Message", pressed Enter, and the field has let go of them.')
+assert hands[3:5] == [("type", "salam"), ("key", "enter")]
+hands[:], desk["bar"] = [], "site.org/an/old/page"  # an address bar that completed a link from its history: that is taken off before Enter
+tools.computer(action="type", target="1", text="site.org", enter=True)
+assert hands[3:6] == [("type", "site.org"), ("key", "delete"), ("key", "enter")]
+desk["bar"] = ""
+# the user's real case (15 Dec): they pressed JARVIS's mic, so its own window has the keyboard, and the next message is typed without a click.
+# The chat comes in front first, the field is read, and the result says what is true
+tools.computer(action="look")
+chat_box, search = uia.Control("field", "Message to Amna", "", (0, 0, 0, 0)), keys["in"]
+keys.update({"to": "jarvis", "in": chat_box}), hands.clear()
+desk["reads"].append(uia.Control("text", "You: Kal milte hain!", "", (0, 130, 300, 150)))
+told = tools.computer(action="type", text="kal milte hain", enter=True)
+assert [h for h in hands if h[0] != "show"][:4] == [("front", 7), ("type", "kal milte hain"), ("key", "enter"), ("result", True)]
+assert told.startswith('Typed 14 characters into field "Message to Amna", pressed Enter') and 'The text shows in the window: You: Kal milte hain!.' in told
+tools._sent.clear()
+assert "but it did before too" in tools.computer(action="type", text="kal milte hain", enter=True)  # the same message twice: the old one proves nothing
+desk["reads"].pop(), tools._sent.clear()  # gone from the field, yet nowhere to be seen: not called sent
+assert "not certain that it was sent" in tools.computer(action="type", text="kal milte hain", enter=True)
+keys["keeps"] = True  # Enter did nothing
+assert "a message has NOT been sent" in tools.computer(action="type", text="kahan ho", enter=True)
+keys.update(keeps=False, deaf=True, held="purana"), hands.clear()  # the field doesn't take it: no Enter, and the old text in it is told
+told = tools.computer(action="type", text="kahan ho", enter=True)
+assert told.startswith("Error: the text did NOT arrive") and '"purana"' in told and ("key", "enter") not in hands
+keys.update(deaf=False, keeps=True)  # old text in a search box: told, and replaced when asked; key names are not typed as text
+assert 'It already held "purana"; clear = True' in tools.computer(action="type", text="naya") and keys["held"] == "purananaya"
+assert "are in it." in tools.computer(action="type", text="naya", clear=True) and keys["held"] == "naya"
+keys["in"], began = uia.Control("field", "Search or start a new chat", "", (0, 0, 0, 0)), time.time()  # a search box: the new words stand alone, no waiting
+told = tools.computer(action="type", text="amna", enter=True)
+assert "and pressed Enter: a search, no message." in told and keys["held"] == "amna" and not agent.SENDS.search(told), (told, keys["held"])
+assert not tools.SEARCH_BOX.match("Message to Search Team") and tools.SEARCH_BOX.match("Find in page")
+keys["in"], keys["held"] = chat_box, "naya"
+assert "those are keys, not text" in tools.computer(action="type", text="{BACKSPACE}{BACKSPACE}") and keys["held"] == "naya"
+keys.update({"keeps": False, "held": "", "in": uia.Control("page", "Chats", "", (0, 0, 0, 0))}), hands.clear()
+assert "keyboard is in no text field" in tools.computer(action="type", text="hi", enter=True) and not [h for h in hands if h[0] in ("type", "key")]
+keys["in"], took, uia.activate = chat_box, uia.activate, lambda hwnd: False  # Windows doesn't let it in front
+assert "can't be brought to the front" in tools.computer(action="type", text="hi") and ("type", "hi") not in hands
+uia.activate, desk["front"] = took, uia.Window(12, "Bank - Pay", "Edge")  # the user went to another window: nothing is typed there
+for call in ({"action": "type", "text": "enter"}, {"action": "key", "text": "enter"}, {"action": "click", "target": "Send"}, {"action": "type", "target": "Message", "text": "hi"}):
+    told = tools.computer(**call)  # a click too: "Hide" went into the user's editor (15 Dec)
+    assert "you last worked in Chats - Messenger (Chrome Beta), and the window in front is now Bank - Pay (Edge)" in told
+assert not [h for h in hands if h[0] in ("type", "key", "click")]
+# a question that closed meanwhile (the user answered it), or a file window that came: nothing is pressed, and what is there now is listed, so
+# that the next step is taken from it (15 Dec: "OK" was pressed in a chat, and the preview with its Send button never told)
+desk["acts"].append(uia.Control("button", "Send file", "", (900, 560, 1000, 600)))
+closed.add(7), hands.clear()
+told = tools.computer(action="click", target="OK")
+assert told.startswith("Error: nothing was typed or pressed: Chats - Messenger (Chrome Beta) has closed meanwhile.") and '[3] button "Send file"' in told
+assert not [h for h in hands if h[0] == "click"] and tools.computer(action="click", target="3").startswith('Did click on button "Send file".')
+closed.clear()
+desk["front"], uia.dialog = uia.Window(14, "Open", "Chrome Beta"), lambda hwnd: hwnd == 14
+told = tools.computer(action="key", text="enter")
+assert "now has another window before it" in told and "Window in front: Open (Chrome Beta)" in told and ("key", "enter") not in hands
+uia.dialog, desk["front"] = lambda hwnd: False, chat
+desk["acts"].pop()
+keys.update({"in": search, "held": ""})
+tools.computer(action="look")
+hands[:] = []  # several numbers: clicked one after another in one step (a keypad took 11 steps, 76 s, on 15 Dec)
+assert tools.computer(action="click", target="2 2, [1]").startswith('Did click on button "Send", button "Send", field "Message".')
+assert [h for h in hands if h[0] == "click"] == [("click", 0.95, 0.52, "left", 1)] * 2 + [("click", 0.05, 0.01, "left", 1)]
+hands[:] = []  # typing goes only where text goes: an old list's tab number once sent words into a chat
+assert "is a button, not a place to type" in tools.computer(action="type", target="2", text="hi") and not hands
+# a password typed for the user: typed, but the log, the step card and the confirm question show dots
+desk["acts"].append(uia.Control("password field", "PIN", "", (0, 30, 100, 50)))
+tools.computer(action="look")
+logged, real_log, hands[:] = [], core.log, []
+core.log = lambda kind, msg: logged.append(msg)
+try:
+    tools.computer(action="type", target="3", text="khufia123")
+    keys["held"] = ""  # a real password box never gives its text back
+    tools.computer(action="type", target="1", text="hello")
+    uia.typing_secret = lambda: True  # the cursor already sits in a password box
+    tools.computer(action="type", text="khufia456")
+finally:
+    core.log, uia.typing_secret = real_log, lambda: False
+assert not any("khufia" in line for line in logged) and "text='•••'" in logged[0] and any("text='hello'" in line for line in logged)
+assert ("type", "khufia123") in hands and ("show", "Typing: •••") in hands and not any("khufia" in str(h[1]) for h in hands if h[0] == "show")
+# a saved secret, typed by its name: the value goes into the password field of the app it is for; anywhere else the user is asked first
+core.save_secret("Messenger PIN", "raaz4417"), tools.computer(action="look")
+real_address, uia.address = uia.address, lambda hwnd: ""
+logged[:], hands[:], asked[:], core.log = [], [], [], lambda kind, msg: logged.append(core.redact(msg))
+keys.update({"in": uia.Control("password field", "PIN", "", (0, 0, 0, 0)), "held": None})
+keys["held"] = ""
+told = tools.computer(action="type", target="3", text="{{messenger pin}}", enter=True)
+assert ("type", "raaz4417") in hands and "raaz4417" not in told + "".join(logged) and not asked, (told, asked)
+hands[:], approve[0] = [], False
+keys["in"] = chat_box
+told = tools.computer(action="type", target="1", text="{{Messenger PIN}}", enter=True)  # into a chat: no
+assert told.startswith("Error: nothing was typed. The user said no") and ("type", "raaz4417") not in hands and "Message to Amna" in asked[0] and "raaz" not in asked[0]
+assert tools.computer(action="type", target="1", text="pin raaz4417 hai").startswith("Error: nothing was typed. The user said no")  # nor when the model knows the value
+assert "no secret is saved as 'bank'" in tools.computer(action="type", target="1", text="{{bank}}") and len(asked) == 2
+approve[0], keys["held"] = True, ""
+assert tools.computer(action="type", target="1", text="{{Messenger PIN}}").startswith("Typed 8 characters") and ("type", "raaz4417") in hands  # the user allowed it
+core.log, uia.address, approve[0], asked[:] = real_log, real_address, False, []
+keys.update({"in": search, "held": ""}), core.MEMORY.write_text("- Chai\n", encoding="utf-8")
+desk["acts"].pop()
+assert "no [9] in the last look" in tools.computer(action="click", target="9")
+desk["covered"], hands[:] = True, []
+assert "something covers it" in tools.computer(action="click", target="2") and hands[-1] == ("result", False)  # a popup over it: no blind click
+desk["covered"], hands[:] = False, []
+assert tools.computer(action="click", target="send").startswith("Did click on send.") and ("click", 0.95, 0.52, "left", 1) in hands  # by name
+hands[:] = []
+told = tools.computer(action="click", target="the blue icon")  # Gemini, and the result tells what is at that spot
+assert told.startswith("Did click on the blue icon. No control has that name; it was looked for on a picture, and what is at that spot is not known.")
+assert ("click", 0.75, 0.25, "left", 1) in hands
+hands[:] = []  # several controls with the name: no guess between them, their numbers instead; the number may come as a bare number
+desk["acts"] += [uia.Control("item", "Amna 6:08 pm", "", (700, 200, 800, 300)), uia.Control("button", "Contact info Amna", "", (0, 60, 90, 90))]
+told = tools.computer(action="click", target="amna")
+assert told == 'Error: nothing was pressed: 2 things here fit \'amna\': [4] item "Amna 6:08 pm"; [5] button "Contact info Amna". Give the number of the one you mean'
+assert not [h for h in hands if h[0] == "click"] and tools.computer(action="click", target=5).startswith('Did click on button "Contact info Amna".')
+assert 'what is at that spot is item "Amna 6:08 pm"' in tools.computer(action="click", target="the blue icon")
+del desk["acts"][2:]
+# the list: a browser's tabs in one line, icons and groups give way in a full window, buttons and fields never do (a chat's Attach button did, 15 Dec)
+many = [uia.Control(uia.BROWSER_TAB, "Chats", "", (0, 0, 9, 9), "selected"), uia.Control(uia.BROWSER_TAB, "News", "", (0, 0, 9, 9))] + [
+    uia.Control(k, f"{k} {i}", "", (0, i, 9, i + 9)) for i in range(60) for k in ("image", "group", "item")] + [
+    uia.Control("button", "Attach", "", (0, 900, 9, 909)), uia.Control("field", "Message", "", (20, 900, 99, 909))]
+shown = tools._listing(dict(enumerate(many, 1)))
+assert shown[0].endswith("Chats (showing) | News") and shown[-3:-1] == ['[183] button "Attach"', '[184] field "Message"'] and shown[-1].startswith("(62 more")
+assert len(shown) == tools.SHOWN + 2 and '"image' not in "".join(shown) and '[180] group "group 59"' not in shown and any('"group 59"' in s for s in shown)
+# a file window: the path replaces what the field held; it took it and closed, or it is still there and says why
+real_dialog, shut, real_calm, calmed = (uia.dialog, uia.gone, uia.enabled), [True], tools._calm, []
+uia.dialog, uia.gone, uia.enabled, tools._calm = lambda h: True, lambda h: shut[0], lambda h: True, lambda: calmed.append(1)
+keys.update({"in": uia.Control("field", "File name:", "", (0, 0, 0, 0)), "held": "old.png"}), tools.computer(action="look"), hands.clear()
+core.DOWNLOADS.mkdir(parents=True, exist_ok=True)
+picture = core.DOWNLOADS / "mera gaana.mp4"
+picture.write_bytes(b"x")
+told = tools.computer(action="type", text=str(picture), enter=True)
+assert "that window took it and closed." in told and ("key", "ctrl+a") in hands and calmed  # the app gets its moment to show the file
+shut[0], keys["held"] = False, ""
+assert "that window is still there: what it says now tells why" in tools.computer(action="type", text=str(picture), enter=True) and len(calmed) == 1
+desk["acts"].append(uia.Control("list item", "Saved Games", "", (0, 700, 90, 730)))  # every file window has this folder: no Save button
+tools.computer(action="look"), desk["acts"].pop()
+hands[:], wrong = [], str(core.DOWNLOADS / "ssstik.mp4")  # a file that isn't there (15 Dec: a name from another folder): not typed, the real ones are told
+told = tools.computer(action="type", text=wrong, enter=True)
+assert told.startswith(f"Error: nothing was typed: there is no file {wrong}. The newest downloads: ") and str(picture) in told and ("type", wrong) not in hands
+desk["acts"].append(uia.Control("button", "Save", "", (900, 560, 1000, 600)))  # where a file is saved, its name is a new one
+tools.computer(action="look")
+assert "there is no file" not in tools.computer(action="type", text=wrong, enter=True) and ("type", wrong) in hands
+desk["acts"].pop(), picture.unlink()
+(uia.dialog, uia.gone, uia.enabled), keys["in"], keys["held"], tools._calm = real_dialog, search, "", real_calm
+# a file window that opens late, after its menu has gone and another button has changed its name (15 Dec, "Photos & videos"): it is waited for
+before = list(desk["acts"])
+desk["acts"] += [uia.Control("menu item", "Photos & videos", "", (0, 300, 90, 330)), uia.Control("button", "Quoted message", "", (0, 400, 90, 430))]
+tools.computer(action="look")
+
+
+def opens_late(x, y, button="left", times=1):
+    desk["acts"] = before + [uia.Control("button", "salam dost", "", (0, 400, 90, 430))]
+    threading.Timer(0.6, lambda: desk.update(front=uia.Window(15, "Open", "Chrome Beta"))).start()
+
+
+plain_click, screen.click, tools.LATE = screen.click, opens_late, 3
+assert "Window in front: Open (Chrome Beta)" in tools.computer(action="click", target="3")
+screen.click, tools.LATE, desk["front"], desk["acts"] = plain_click, 0, chat, before
+tools.computer(action="look")
+hands[:] = []
+# never blind: every action's result says what changed, read back from the window; a number keeps its control, and one that changed since
+# the model read it is not pressed (15 Dec: Mute and Pause pressed twice each from one old list, every press undoing the last)
+player = [uia.Control("button", "Pause", "", (10, 900, 50, 940)), uia.Control("button", "Mute", "", (60, 900, 100, 940)),
+          uia.Control("slider", "Seek", "0:05 of 9:00", (10, 880, 900, 890)), uia.Control("button", "More", "", (800, 100, 840, 140)),
+          uia.Control("link", "Episode 1", "", (600, 100, 780, 140)), uia.Control("button", "More", "", (800, 200, 840, 240)),
+          uia.Control("link", "Episode 2", "", (600, 200, 780, 240)), uia.Control("button", "Captions", "", (110, 900, 150, 940), "off")]
+desk["acts"], desk["reads"] = list(player), [uia.Control("text", "Volume: 100% (a slider)", "", (0, 0, 0, 0))]
+
+
+def press(n, **now):
+    """What the app does when the control in place n is clicked: it changes as given."""
+    def click(x, y, button="left", times=1):
+        hands.append(("click", round(x * 1000), round(y * 1000)))
+        desk["acts"][n] = uia.Control(**{**desk["acts"][n].__dict__, **now})
+    return click
+
+
+plain_click = screen.click
+tools.computer(action="look")
+screen.click, hands[:] = press(1, name="Unmute"), []
+told = tools.computer(action="click", target="2")
+assert told.endswith('Changed: [2] button "Mute" is now button "Unmute".') and ("click", 80, 920) in hands
+screen.click, hands[:] = plain_click, []
+assert tools.computer(action="click", target="2") and ("click", 0.08, 0.92, "left", 1) in hands  # told it is Unmute now: the number may be used
+desk["acts"][0], desk["acts"][7], hands[:] = uia.Control("button", "Play", "", (10, 900, 50, 940)), uia.Control(**{**player[7].__dict__, "state": "on"}), []
+told = tools.computer(action="click", target="1")  # the user paused it meanwhile: pressing would start it again
+assert told.startswith('Error: [1] was not pressed: it was button "Pause" when you read it and is now button "Play".') and not [h for h in hands if h[0] == "click"]
+assert 'was button "Captions" (off)' in tools.computer(action="click", target="8").replace("it was", "was") and not [h for h in hands if h[0] == "click"]
+assert tools.computer(action="click", target="1").startswith('Did click on button "Play".')  # now it knows
+desk["acts"] = list(player)
+tools.computer(action="look")
+screen.click, hands[:] = press(1, name="Unmute"), []
+told = tools.computer(action="click", target="2 2")  # the second press of a pair would undo the first: it stops and says so
+assert told.startswith('Did click on button "Mute". Then stopped: [2] was not pressed') and len([h for h in hands if h[0] == "click"]) == 1
+screen.click = plain_click
+# the page scrolled by one row: each number follows its control, also where several share a name; what scrolled away is refused
+desk["acts"] = list(player)
+tools.computer(action="look")
+row = lambda c: uia.Control(c.kind, c.name, c.value, (c.rect[0], c.rect[1] - 100, c.rect[2], c.rect[3] - 100))
+desk["acts"], hands[:] = player[:3] + [row(player[5]), row(player[6]), player[7]], []
+assert tools.computer(action="click", target="6").startswith("Did click on") and ("click", 0.82, 0.12, "left", 1) in hands  # the second row's More, moved up
+hands[:] = []
+assert "no [4] in the last look" in tools.computer(action="click", target="4") and "no [5] in" in tools.computer(action="click", target="5")
+desk["acts"] = list(player)
+tools.computer(action="look")
+desk["acts"], hands[:] = player[:3] + [row(player[5]), row(player[6]), player[7]], []
+assert "no longer on the screen" in tools.computer(action="click", target="4") and not [h for h in hands if h[0] == "click"]  # not the other row's More
+# counters alone are no effect; new controls and texts are named with numbers of their own; a whole new screen comes as a new list
+desk["acts"] = list(player)
+tools.computer(action="look")
+desk["acts"][2] = uia.Control("slider", "Seek", "0:09 of 9:00", player[2].rect)
+told = tools.computer(action="key", text="uparrow")
+assert 'Changed: [3] slider "Seek" = "0:05 of 9:00" is now slider "Seek" = "0:09 of 9:00".' in told
+desk["acts"], desk["reads"] = desk["acts"][1:] + [uia.Control("menu item", "Quality", "", (300, 300, 400, 330))], [uia.Control("text", "Volume: 95%", "", (0, 0, 0, 0))]
+told = tools.computer(action="key", text="down")
+assert told.endswith('Changed: new: [9] menu item "Quality"; gone: [1] button "Pause"; new text: Volume: 95%.')
+assert tools.computer(action="click", target="9").startswith('Did click on menu item "Quality".') and "no [1]" in tools.computer(action="click", target="1")
+desk["acts"] = [uia.Control("link", f"Result {'abcdefghijklmnopqrstuvwxyz'[i]}", "", (0, i * 30, 200, i * 30 + 20)) for i in range(26)]
+told = tools.computer(action="key", text="enter")
+assert "The screen is a different one now:\nWindow in front: Chats - Messenger (Chrome Beta)\n[1] link \"Result a\"" in told and "[26]" in told
+abc = "abcdefghijklmnopqrstuvwxyz"
+desk["acts"] = [uia.Control("button", f"Old {c}", "", (0, i * 30, 200, i * 30 + 20)) for i, c in enumerate(abc[:18])]
+tools.computer(action="look")
+desk["acts"] = [uia.Control("button", f"New {c}", "", (0, i * 30, 200, i * 30 + 20)) for i, c in enumerate(abc[:18])]
+told = tools.computer(action="key", text="enter")
+assert all(f'[{i}] button "Old {c}" is now button "New {c}"' in told for i, c in enumerate(abc[:18], 1))  # none renamed behind the model's back
+# another window in front, unread so far: its numbers don't collide with the old list's; a page that isn't there yet is said to be missing
+desk["front"] = uia.Window(12, "Save as", "Chrome Beta")
+assert "Window in front: Save as (Chrome Beta)" in tools.computer(action="click", target="1")
+desk["front"], tools._last["window"] = uia.Window(13, "Other", "Chrome Beta"), None  # the first action of all: done, and the window is listed with it
+told = tools.computer(action="click", target="the picture of a cat")
+assert told.startswith("Did click on the picture of a cat.") and "Window in front: Other (Chrome Beta)\n[1] " in told and min(tools._last["items"]) == 1
+desk["front"], desk["page"] = chat, False
+assert tools.computer(action="look").endswith(tools.NO_PAGE)
+desk["page"] = True
+tools.computer(action="look")
+desk["page"] = False
+assert tools.NO_PAGE in tools.computer(action="key", text="f5")
+desk["page"] = True
+# what is typed at the end of a long text is seen too, though the list shows only its start; a password typed is never read back
+desk["acts"] = [uia.Control("field", "Body", "x" * 200, (0, 0, 500, 500)), *player]
+tools.computer(action="look")
+screen.type_text = lambda text: type_text(text) or desk["acts"].__setitem__(0, uia.Control("field", "Body", "x" * 200 + text, (0, 0, 500, 500)))
+assert 'field "Body" now ends with "' in (told := tools.computer(action="type", target="1", text="khatam")) and told.endswith('xkhatam".')
+uia.typing_secret = lambda: True
+assert "khufia789" not in tools.computer(action="type", text="khufia789")
+uia.typing_secret, screen.type_text = lambda: False, type_text
+desk["acts"], desk["reads"] = [], []  # an app that shows UI Automation nothing: the screenshot answers
+assert tools.computer(action="look") == "Notepad is open."
+desk["acts"] = [uia.Control("button", "Send", "", (900, 500, 1000, 540))] * 3
+tools.computer(action="look")
+real_still, tools.STILL = tools.STILL, 0.05
+pointer[0], hands[:] = (900, 120), []  # the user moved the mouse: JARVIS waits for it to rest, then goes on by itself
+done = tools.computer(action="type", text="salam")
+assert done.startswith('Typed 5 characters into field "Message", and they are in it.') and "moved the mouse" in done and ("type", "salam") in hands
+tools.STILL = real_still
+assert "Switched to Chats - Messenger (Chrome Beta)" in tools.computer(action="switch", target="chrome beta")
+assert tools.computer(action="windows") == "Chats - Messenger (Chrome Beta)"
+notepad, mail = uia.Window(9, "Untitled - Notepad", "notepad"), uia.Window(8, "Inbox - Mail", "Chrome Beta")
+uia.windows, hands[:] = lambda own=None: [chat, mail, notepad], []  # "look at Notepad": that window and its own list
+assert tools.computer(action="look", target="Notepad").startswith("Switched to Untitled - Notepad (notepad).") and ("front", 9) in hands
+assert tools.computer(action="look", target="is it dark mode") == "Notepad is open."  # a question: a screenshot
+closed = []  # closing the way the X button does: every window of an app named exactly, else the window named; one asks about saving
+uia.close = lambda hwnd: closed.append(hwnd) or hwnd != 9
+assert tools.computer(action="close", target="chrome beta") == "Closed Chats - Messenger (Chrome Beta); Inbox - Mail (Chrome Beta)." and closed == [7, 8]
+assert "Still open, perhaps asking about unsaved work: Untitled - Notepad (notepad)" in tools.computer(action="close", target="untitled notepad")
+assert "no open window matches" in tools.computer(action="close", target="excel") and "no open window matches" in tools.computer(action="close")
+uia.windows = lambda own=None: [desk["front"]] if desk["front"] else []
+desk["front"] = None
+assert "no open window matches" in tools.computer(action="switch", target="excel")
+desk["front"] = chat
 tools.vision = lambda data, question, mime="image/jpeg": '{"point": null}'
 assert "not on the screen" in tools.computer(action="double_click", target="a purple elephant") and hands[-1] == ("result", False)
 tools.vision = lambda data, question, mime="image/jpeg": '{"point": [1200, -5]}'
 assert tools._aim("anything") == (0.0, 1.0)  # an answer off the edge stays on the screen
+# a browser window full of tabs isn't closed for one of them (16 Dec: two songs and a third tab went): not by its X, by number or name, nor by
+# a key; the call is sent back once, then the user is asked. Their own words for all of it are enough
+no_tabs, acts_before = uia.tabs, desk["acts"]
+desk["acts"] = [uia.Control("button", "Close" + uia.WHOLE, "", (900, 0, 1000, 20)), uia.Control("button", "Pause (k)", "", (0, 500, 40, 540)), uia.Control("button", "Next", "", (50, 500, 90, 540))]
+uia.tabs = lambda hwnd: [uia.Tab("Song one - YouTube", True, None, True), uia.Tab("Song two - YouTube", False, None, True)]
+for how in ({"action": "click", "target": "1"}, {"action": "click", "target": "Close (the whole window)"}, {"action": "key", "text": "Alt + F4"}, {"action": "close", "target": "chrome beta"}):
+    tools.hear("Chrome mein do gaane chal rahe hain, ek band karo"), tools.computer(action="look")
+    hands[:], asked[:], approve[0], gone_windows = [], [], False, []
+    uia.close = lambda hwnd: gone_windows.append(hwnd) or True
+    pressed = lambda: gone_windows or [h for h in hands if h[0] in ("click", "key")]
+    told = tools.computer(**how)
+    assert told.startswith("Error: nothing was closed. That closes 2 tabs at once") and not pressed() and not asked, (how, told)
+    assert "said no" in tools.computer(**how) and len(asked) == 1 and not pressed(), how
+    approve[0] = True
+    assert not tools.computer(**how).startswith("Error") and pressed(), how
+    tools.hear("Chrome band kar do"), tools.computer(action="look")
+    hands[:], asked[:] = [], []
+    assert not tools.computer(**how).startswith("Error") and pressed() and not asked, how
+uia.tabs, desk["acts"] = no_tabs, acts_before
+assert all(tools.ALL_OF_IT.search(t) for t in ("Chrome Beta band karo", "yeh window band kar do", "saare tabs band karo", "کروم بند کر دو", "sab band karo"))
+assert not any(tools.ALL_OF_IT.search(t) for t in ("Chrome Beta mein ek gaana band karo", "ek off kar do", "اب دو سونگ پلے ہیں ایک آف کر دو", "کروم میں ایک گانا بند کرو", "sab se pehla gaana band karo", "YouTube pause karo"))
+tools.hear("")
+assert uia.tab_name("Song - YouTube - Audio playing - Memory usage - 22.3 MB") == ("Song - YouTube", True) and uia.tab_name("Song - Audio muted") == ("Song", False)
+assert uia.tab_name("Why audio playing matters - Blog") == ("Why audio playing matters - Blog", False)
 core.settings["mode"], approve[0], asked[:] = "risky", False, []
-assert "said no" in tools.computer(action="click", target="the Send button") and asked == ["Screen: click the Send button"]
+tools.computer(action="look")
+assert "said no" in tools.computer(action="click", target="1") and asked == ['Screen: click button "Send"']  # risky by the control's name
 assert tools.computer(action="fly").startswith("Error")
-for n, fn in real_screen.items():
+for n, fn in [*real_screen.items()]:
     setattr(screen, n, fn)
-tools.overlay, tools.vision, tools._hands["at"], asked[:] = real_overlay, real_vision, None, []
+for n, fn in real_uia.items():
+    setattr(uia, n, fn)
+tools.overlay, tools.vision, tools._hands["at"], tools.SETTLE, tools.LATE, asked[:] = real_overlay, real_vision, None, real_settle, real_late, []
+# the PC's volume: read before and after, so a full one isn't "raised"; a muted PC asked for more sound is unmuted
+pc, real_sound = [100, False], (sound.read, sound.write)
+sound.read = lambda: tuple(pc)
+sound.write = lambda percent=None, muted=None: pc.__setitem__(slice(None), [pc[0] if percent is None else percent, pc[1] if muted is None else muted])
+assert tools.volume() == "The PC volume is 100%, not muted."
+assert tools.volume(to="+10").startswith("Nothing changed: the PC volume was already 100%, not muted. That is the highest") and pc == [100, False]
+assert tools.volume(to="40%") == "The PC volume was 100%; it is now 40%." and tools.volume(to="- 15") == "The PC volume was 40%; it is now 25%."
+assert tools.volume(to="Mute") == "The PC volume was 25%; it is now 25% and muted." and tools.volume(to="mute").startswith("Nothing changed")
+assert tools.volume(to="+10") == "The PC volume was 25% and muted; it is now 35%." and tools.volume(to="-90").endswith("it is now 0%.")
+assert tools.volume(to="full").startswith("Error")
+sound.read, sound.write = real_sound
+# the desktop helpers themselves: a control by its whole name, or the only one containing the words; a window by title and app name
+items = [uia.Control("button", "Send", "", (0, 0, 9, 9)), uia.Control("button", "Send later", "", (0, 0, 9, 9)), uia.Control("link", "Help", "", (0, 0, 9, 9))]
+names = lambda found: [c.name for c in found]
+assert names(uia.find(items, "send")) == ["Send"] and names(uia.find(items, "hel")) == ["Help"] and uia.find(items, "nothing") == [] == uia.find(items, "")
+assert names(uia.find(items[1:] + [uia.Control("button", "Send later too", "", (0, 0, 9, 9))], "send la")) == ["Send later", "Send later too"]
+assert uia.find([uia.Control("button", "Unmute (m)", "", (0, 0, 9, 9))], "mute") == []  # the opposite of what was asked
+assert names(uia.find(items, '"Send later"')) == ["Send later"]  # quoted, the way the model copies a name from the list
+# a row, its cell and the group in it under one name are one thing; the button in a group of its name is the one to press
+nest = [uia.Control("item", "Amna 6:08 pm", "", (0, 0, 300, 60)), uia.Control("item", "Amna 6:08 pm", "", (0, 1, 300, 59)), uia.Control("group", "Attach", "", (0, 100, 40, 140)),
+        uia.Control("button", "Attach", "", (2, 102, 38, 138)), uia.Control("item", "Amna 6:08 pm", "", (400, 0, 700, 60))]
+assert [(c.kind, c.rect[0]) for c in uia._distinct(nest)] == [("item", 0), ("item", 400), ("button", 2)]
+two = [uia.Window(1, "Inbox - Mail", "Chrome"), uia.Window(2, "Inbox - Mail", "Chrome Beta")]
+real_windows, uia.windows = uia.windows, lambda own=None: two
+assert uia.find_window("Chrome Beta").hwnd == 2 and uia.find_window("chrome").hwnd == 1 and uia.find_window("excel") is None
+assert uia.find_window("mail chrome beta", every=True).hwnd == 2 and uia.find_window("mail calendar", every=True) is None
+uia.windows = real_windows
 
-# YouTube: words find the top match, a link is used as it is; play opens Chrome; a download reports back as an event when it ends
-opened, real_yt, real_startfile = [], tools._yt_search, os.startfile
+# YouTube: words find the top match, a link is used as it is; play opens the user's own browser and profile (Settings), else
+# Windows' default browser; a download reports back as an event when it ends, shows its progress, and can be cancelled
+opened, real_yt, real_startfile, real_browsers, real_popen = [], tools._yt_search, os.startfile, tools.browsers, tools.subprocess.Popen
 tools._yt_search = lambda query, count: [{"id": "abc123", "title": "Naat", "channel": "Ch", "duration": 3725}][:count]
-os.startfile = lambda item, arguments="": opened.append((item, arguments))
-assert tools.youtube(action="play", query="koi achhi naat") == "Playing: Naat · Ch · 1:02:05 · https://www.youtube.com/watch?v=abc123"
-assert tools.youtube(action="play", query="yeh chalao https://youtu.be/xyz?t=5") == "Playing: https://youtu.be/xyz?t=5"
-assert opened == [("chrome", '"https://www.youtube.com/watch?v=abc123"'), ("chrome", '"https://youtu.be/xyz?t=5"')]
+os.startfile = lambda item, arguments="": opened.append(("default", item))
+tools.browsers = lambda: {"Chrome": ("C:/c/chrome.exe", {}), "Chrome Beta": ("C:/cb/chrome.exe", {"Default": "Mr · Mr Hidden"})}
+assert [tools._place(u)[0] for u in ("https://www.site.org/a/", "http://en.site.org", "m.site.org", "x.org", "mail.site.org", "www.org")] == [
+    "site.org", "site.org", "site.org", "x.org", "mail.site.org", "www.org"] and tools._place("https://www.site.org/a/")[1] == "a"
+# a stand-in browser: windows of [title, address] tabs; [hwnd, app, tabs, which one shows, the name on its profile button]
+bro, real_web, real_press = [], {n: getattr(uia, n) for n in ("windows", "pid", "tabs", "choose", "address", "address_bar", "activate", "in_front", "account", "close_tab")}, screen.press
+box, sites = {"front": None, "typed": "", "bar": True}, {"youtube.com": "YouTube", "example.com": "Example Domain", "google.com": "x - Google Search", "chat.site.com": "Chat"}
+
+
+def start_browser(args):
+    opened.append(args)
+    url = next((a for a in args[1:] if a.startswith("http")), "")
+    page = [sites.get(tools._place(url)[0], "New Tab"), "/".join(tools._place(url)).rstrip("/")]
+    if url and bro:  # what Chrome does: a link goes to the window used last, no link makes a new window
+        win = next((b for b in bro if b[0] == box["front"]), bro[0])
+        win[2].append(page)
+        win[3] = len(win[2]) - 1
+    else:
+        bro.append([100 + len(bro), {"cb": "Chrome Beta", "c": "Chrome"}[Path(args[0]).parent.name], [page], 0, ""])
+
+
+def address_bar(h, put=None):
+    if put and box["bar"]:
+        box["typed"] = put + box.pop("completed", "")
+    return box["typed"] if box["bar"] else ""
+
+
+def press_enter(combo):
+    if combo == "delete":
+        box["typed"] = box["typed"].removesuffix("/old")
+    if combo != "enter":
+        return
+    win = next(b for b in bro if b[0] == box["front"])
+    win[2][win[3]] = [sites[tools._place(box["typed"])[0]] + " 2", "/".join(tools._place(box["typed"]))]
+
+
+win_of = lambda h: next(b for b in bro if b[0] == h)
+uia.windows = lambda own=None: [uia.Window(b[0], b[2][b[3]][0], b[1]) for b in bro]
+def close_tab(h, tab):
+    win_of(h)[2].pop(tab.element[1])
+    win_of(h)[3] = 0
+    return True
+
+
+uia.close_tab, uia.pid, uia.account, uia.in_front = close_tab, lambda h: h, lambda h: win_of(h)[4], lambda h: box["front"] == h
+uia.tabs = lambda h: [uia.Tab(t[0], i == win_of(h)[3], (h, i)) for i, t in enumerate(win_of(h)[2])]
+uia.choose = lambda tab: win_of(tab.element[0]).__setitem__(3, tab.element[1]) or True
+uia.address, uia.address_bar = lambda h, wait=0, title="": "https://www." + win_of(h)[2][win_of(h)[3]][1], address_bar
+uia.activate, screen.press = lambda h: box.update(front=h) or True, press_enter
+tools.subprocess.Popen = start_browser
+core.settings["browser"], core.settings["browser_profile"] = "Chrome Beta", "Default"
+# closed: it is started, with the profile from Settings; open: its window and the site's tab are used, and no window is ever added
+assert tools.open_chrome(url_or_search="example.com") == "Opened in Chrome Beta, in a new window, since it was not open: https://example.com"
+assert opened.pop() == ["C:/cb/chrome.exe", "--profile-directory=Default", "https://example.com"] and len(bro) == 1
+assert tools.open_chrome().startswith("Chrome Beta was already open") and tools.open_item(target="Google Chrome Beta").startswith("Chrome Beta was already")
+assert tools.open_item(target="chrome").startswith("Chrome Beta was already open") and not opened  # plain Chrome: the edition in Settings
+# a browser the user names for one request: found among those installed now, and Settings stay; plain "Chrome" is still theirs
+real_list, tools.browsers = tools.browsers, lambda: {"Chrome": ("C:/c/chrome.exe", {}), "Chrome Beta": ("C:/cb/chrome.exe", {}), "Edge": ("C:/e/msedge.exe", {})}
+for said_name, found in (("normal Chrome", "Chrome"), ("Google Chrome", "Chrome"), ("my google chrome browser", "Chrome"), ("simple chrome browser", "Chrome"), ("Chrome", "Chrome Beta"), ("chrome beta", "Chrome Beta"),
+                         ("Microsoft Edge", "Edge"), ("Firefox", None), ("Brave", None)):
+    assert tools._browser_named(said_name) == found, said_name
+told = tools.open_chrome(url_or_search="example.com", browser="Firefox")
+assert told.startswith("Error: nothing was opened. 'Firefox' is not on this PC. Its browsers: Chrome, Chrome Beta, Edge") and not opened
+shown_in, real_show, tools._show = [], tools._show, lambda url="", tab="", name=None, new=False, profile="": shown_in.append((url, name, profile)) or "ok"
+tools.open_chrome(url_or_search="example.com", browser="normal Chrome"), tools.open_chrome(url_or_search="example.com"), tools.open_chrome(browser="Edge")
+assert "'Opera' is not on this PC" in tools.youtube(action="play", query="koi naat", browser="Opera")
+tools.youtube(action="play", query="youtube", browser="Edge")
+assert shown_in == [("https://example.com", "Chrome", ""), ("https://example.com", None, ""), ("", "Edge", ""), ("https://www.youtube.com", "Edge", "")], shown_in
+# a profile by the name the user says: in the browser named, or, when no edition was named, in the only one that has it; else the user is asked
+tools.browsers = lambda: {"Chrome": ("C:/c/chrome.exe", {"Default": "Amna · Amna Khan", "Profile 2": "Office · Amna Work", "Profile 3": "Ali"}),
+                          "Chrome Beta": ("C:/cb/chrome.exe", {"Default": "Alina · Alina Shah", "Profile 1": "Office", "Profile 2": "Office"})}
+for said_name, said_profile, where in (("normal Chrome", "Amna Khan", ("Chrome", "Default")), ("Chrome", "alina profile", ("Chrome Beta", "Default")), ("", "Ali", ("Chrome", "Profile 3")),
+                                       ("Google Chrome", "Ali", ("Chrome", "Profile 3")), ("Chrome", "Khan", ("Chrome", "Default")), ("", "", (None, "")), ("Edge", "", None),
+                                       ("Chrome Beta", "profile 2", ("Chrome Beta", "Profile 2"))):
+    assert tools._where(said_name, said_profile) == ((*where, "") if where else (None, "", tools._not_here("Edge"))), (said_name, said_profile)
+told = tools.open_chrome(browser="Chrome Beta", profile="office")
+assert "Several profiles of Chrome Beta fit 'office': Office (Profile 1), Office (Profile 2). But Chrome has Office · Amna Work (Profile 2)." in told and "asking which one they mean" in told
+tools.hear("koi naat Amna profile mein")
+told = tools.youtube(action="play", query="koi naat", browser="Chrome Beta", profile="Amna")
+assert told.startswith("Error: nothing was opened. Chrome Beta has no profile 'Amna'. Its profiles: Alina · Alina Shah (Default), ") and "But Chrome has Amna" in told
+assert "which profile do they mean" in tools.open_chrome(url_or_search="example.com") and "which profile" in tools.open_chrome(browser="Chrome", profile="Ali")  # not another one instead
+assert not tools.youtube(action="downloads").startswith("Error")
+assert tools._where("normal Chrome", "Amnah")[2] and tools._where("normal Chrome", "Amna Khan") == ("Chrome", "Default", "")  # a name that sounds the same is fine
+tools.hear("naya kaam")
+shown_in.clear(), tools.open_chrome(url_or_search="example.com", browser="Google Chrome", profile="Amna Khan"), tools.open_chrome(url_or_search="example.com", profile="Default")
+assert shown_in == [("https://example.com", "Chrome", "Default"), ("https://example.com", None, "")]
+# the edition of Chrome in the user's own words holds when the call leaves it out, in any of their scripts; two of them, or none, say nothing
+for words, called, found in (("Google Chrome mein kholo", "", "Chrome"), ("گوگل کروم میں کھولو", "Chrome", "Chrome"), ("नॉर्मल क्रोम में खोलो", "", "Chrome"), ("کروم بیٹا میں کھولو", "", "Chrome Beta"),
+                             ("Google Chrome Beta mein", "", "Chrome Beta"), ("Chrome mein kholo", "", None), ("normal Chrome ya Chrome Beta?", "", None), ("Google Chrome mein", "Chrome Beta", "Chrome Beta")):
+    tools.hear(words)
+    assert tools._where(called, "")[0] == found, words
+tools.hear("")
+tools._show, tools.browsers = real_show, real_list
+assert core.settings["browser"] == "Chrome Beta"
+plays = {"now": ("Playing", "Naat"), "asked": []}  # what Windows would say plays
+
+
+def player(do="", title=""):
+    plays["asked"].append(do)
+    was = plays["now"]
+    if do in plays.get("takes", ()):
+        plays["now"] = ("Paused" if do == "pause" else "Playing", was[1] + (" 2" if do == "next" else ""))
+    return was, plays["now"]
+
+
+real_player, tools.sound.player, real_start, tools.START, real_front, uia.front = tools.sound.player, player, tools.START, 0.5, uia.front, lambda: uia.windows()[0]
+told = tools.youtube(action="play", query="koi achhi naat")
+assert told.endswith("It plays now.")
+assert told.startswith("Video: Naat · Ch · 1:02:05 · https://www.youtube.com/watch?v=abc123\nOpened in Chrome Beta, in a new tab of the window that was already open")
+assert len(bro) == 1 and "Tabs open now: Example Domain; YouTube (showing)" in told and len(opened) == 1
+# the next video gets a tab of its own: what the user has open on YouTube stays (16 Dec: a song took the place of their lecture)
+told = tools.youtube(action="play", query="yeh chalao https://www.youtube.com/watch?v=xyz&t=5")
+assert "in a new tab of the window that was already open" in told and [t[1] for t in bro[0][2]] == ["example.com", "youtube.com/watch?v=abc123", "youtube.com/watch?v=xyz&t=5"]
+opened.pop(), bro[0][2].pop(), uia.choose(uia.tabs(100)[0])
+# another page of a site that is open goes into its tab; what the browser adds to the link from its history is taken off before Enter
+box["completed"] = "/old"
+told = tools.open_chrome(url_or_search="https://www.youtube.com/feed", tab="YouTube")
+assert "in that same tab, which shows \"YouTube 2\" now" in told and bro[0][2][1][1] == "youtube.com/feed" and len(opened) == 1 and len(bro[0][2]) == 2
+uia.choose(uia.tabs(100)[0])
+assert tools.open_chrome(url_or_search="https://www.youtube.com/") == "youtube.com was already open in Chrome Beta: its tab is in front now, nothing new was opened."
+assert bro[0][3] == 1 and bro[0][2][1][0] == "YouTube 2"  # only shown: what the tab had stays
+# opened, but the browser keeps the video still: its big Play button is pressed, and only what plays is told to play; a muted one is
+# known by its seek bar, since Windows doesn't list it
+plays["now"], page = ("", ""), {"pressed": 0, "bar": iter(["0:00"] * 99)}
+
+
+def page_part(h, name, press=False):
+    if name == "ytp-progress-bar":
+        return next(page["bar"])
+    page["pressed"] += press
+    if page.get("works"):
+        plays["now"] = ("Playing", "YouTube 2")
+    return "Play"
+
+
+real_part, uia.page_part, tools.START = uia.page_part, page_part, 1
+assert "does NOT play yet" in tools._started() and page["pressed"]
+page["works"] = True
+assert tools._started() == "It plays now."
+plays["now"], page["works"], page["bar"] = ("", ""), False, iter(["9:00", "0:00", "0:01", "0:02"])
+assert "its own player is muted" in tools._started()
+uia.page_part, plays["now"] = real_part, ("Paused", "YouTube 2")
+for do, takes, says in (("pause", (), "It was already Paused"), ("resume", ("resume",), "Playing now"), ("resume", (), "It was already Playing"),
+                        ("pause", (), "Error: \"YouTube 2\" is still Playing"), ("pause", ("pause",), "Paused now"), ("playing", (), "Paused: "),
+                        ("next", ("next",), "Next one: \"YouTube 2 2\""), ("next", (), "Error: ")):
+    plays["takes"] = takes
+    assert tools.youtube(action=do).startswith(says), (do, tools.youtube(action="playing"))
+plays["now"] = ("", "")
+assert "button named Pause" in tools.youtube(action="pause") and "button named Play" in tools.youtube(action="resume")
+# two songs at once: the one named is paused by its own tab's button, and the tab that showed comes back; Windows itself knows only one player
+kept_bro = [b[:2] + [[t[:] for t in b[2]]] + b[3:] for b in bro]
+bro[:] = [[100, "Chrome Beta", [["Lecture", "youtube.com/l"], ["Song one - YouTube", "youtube.com/1"], ["Song two - YouTube", "youtube.com/2"], ["Notes", "x.org"]], 0, ""]]
+runs = {"Song one - YouTube": True, "Song two - YouTube": True}
+bro_tabs, uia.tabs = uia.tabs, lambda h: [uia.Tab(t.title, t.selected, t.element, runs.get(t.title, False)) for t in bro_tabs(h)]
+
+
+def player_button(h, name, press=False):
+    here = win_of(h)[2][win_of(h)[3]][0]
+    if name != "ytp-play-button" or here not in runs:
+        return ""
+    said = "Pause (k)" if runs[here] else "Play (k)"
+    runs[here] ^= press and not runs.get("deaf")
+    return said
+
+
+uia.page_part = player_button
+assert tools.youtube(action="pause", query="song two") == 'Paused now: "Song two - YouTube". Still playing: "Song one - YouTube".' and bro[0][3] == 0
+assert runs == {"Song one - YouTube": True, "Song two - YouTube": False}
+assert tools.youtube(action="pause", query="song two").startswith("It was already paused") and tools.youtube(action="resume", query="song two").startswith("Playing now")
+told = tools.youtube(action="pause", query="song")
+assert "Several tabs fit 'song'" in told and "Tabs that play sound: Song one - YouTube (plays sound)" in told and all(runs.values())
+assert "No open tab has 'film'" in tools.youtube(action="pause", query="film")
+plays["now"], plays["takes"] = ("Playing", "Song one"), ("pause",)
+assert tools.youtube(action="pause") == 'Paused now: "Song one". Other tabs that play sound: "Song two - YouTube".'
+runs["deaf"] = True
+assert "did not take the order" in tools.youtube(action="pause", query="song one") and bro[0][3] == 0
+assert tools._tab_line("Song one", True, True) == "Song one (showing) (plays sound)"
+uia.tabs, uia.page_part, bro[:] = bro_tabs, real_part, kept_bro
+tools.sound.player, tools.START, uia.front = real_player, real_start, real_front
+assert tools.youtube(action="play", query="YouTube").startswith("youtube.com was already open") and bro[0][2][1][0] == "YouTube 2"  # the site, no video
+# a tab of another site that merely has the word in its title is put back; a site whose title has another name is found by `tab`
+bro[0][2] += [["how to use example - Videos", "videos.com/7"], ["(3) Inbox - Messenger", "chat.site.com/inbox"]]
+bro[0][2][0] = ["Nothing", "nothing.org"]
+uia.choose(uia.tabs(100)[1])
+assert "in a new tab of the window that was already open" in tools.open_chrome(url_or_search="example.com") and bro[0][2][-1][1] == "example.com"
+uia.choose(uia.tabs(100)[1])
+assert "already open in Chrome Beta: its tab is in front" in tools.open_chrome(url_or_search="chat.site.com", tab="messenger") and bro[0][3] == 3
+count = len(bro[0][2])  # asked for a new tab: a new one, though the site is open
+assert "in a new tab of the window" in tools.open_chrome(url_or_search="example.com", new_tab=True) and len(bro[0][2]) == count + 1
+# an empty tab is used rather than left behind; a window of another profile isn't the user's; JARVIS's own Chrome isn't either
+real_address, uia.address = uia.address, lambda h, wait=0, title="": "chrome://newtab/" if win_of(h)[2][win_of(h)[3]][1] == "" else real_address(h)
+bro[0][2], bro[0][3] = [["New Tab", ""]], 0
+assert "in the empty tab of the Chrome Beta window" in tools.open_chrome(url_or_search="example.com") and len(bro[0][2]) == 1
+box.update(bar=False, typed="")  # the address bar can't be reached: nothing is typed into the page, a new tab it is
+assert "in a new tab of the window" in tools.open_chrome(url_or_search="https://example.com/page") and box["typed"] == "" and len(bro[0][2]) == 2
+box["bar"] = True
+# the tab that shows counts by its title when its page can't be read, and with no tab to be read nothing is opened twice (15 Dec: a second WhatsApp)
+kept_address, uia.address, bro[0][2], bro[0][3] = uia.address, lambda h, wait=0, title="": "", [["Chat Business", "chat.site.com"]], 0
+assert "already open" in tools.open_chrome(url_or_search="https://chat.site.com", tab="chat") and len(bro[0][2]) == 1
+kept_tabs, uia.tabs, bro[0][2][0][0], launches = uia.tabs, lambda h: [], "Film - Google Chrome", len(opened)
+assert "its tabs can't be read now" in tools.open_chrome(url_or_search="https://chat.site.com", tab="chat") and len(opened) == launches
+uia.address, uia.tabs, bro[0][2] = kept_address, kept_tabs, [["Example Domain", "example.com"], ["Example Domain", "example.com/page"]]
+bro.insert(0, [55, "Chrome Beta", [["Example Domain", "example.com"]], 0, "Office"])
+tools.browsers = lambda: {"Chrome": ("C:/c/chrome.exe", {}), "Chrome Beta": ("C:/cb/chrome.exe", {"Default": "Mr · Mr Hidden", "Profile 1": "Office"})}
+assert [w.hwnd for w in tools._browser_windows("Chrome Beta", tools.browsers()["Chrome Beta"][1])] == [100]
+# a profile the user names: only the window that shows its name is used; else the browser opens one with that profile, and the result says so
+office = "Chrome Beta (profile Office)"
+assert tools._show("https://example.com", name="Chrome Beta", profile="Profile 1") == f"example.com was already open in {office}: its tab is in front now, nothing new was opened."
+assert box["front"] == 55 and tools._show(name="Chrome Beta", profile="Profile 1").startswith(f"{office} was already open")
+bro[0][4], launches = "", len(opened)
+assert tools._show("https://example.com", name="Chrome Beta", profile="Profile 1").startswith(f"Opened in {office}, in a new tab")
+assert opened[launches:] == [["C:/cb/chrome.exe", "--profile-directory=Profile 1", "https://example.com"]]
+bro[0][2].pop(), opened.pop()
+bro[0][3], bro[0][4] = 0, "Office"
+tools._own_chrome.add(100)
+assert [w.hwnd for w in tools._browser_windows("Chrome Beta", {})] == [55]
+tools._own_chrome.clear()
+# computer: windows lists the tabs, and switch finds a tab behind the one that shows
+bro[:] = [[7, "Chrome Beta", [["Example Domain", "example.com"], ["(3) Inbox - Messenger", "chat.site.com"]], 0, ""]]
+assert tools.computer(action="windows") == "Example Domain (Chrome Beta) · tabs: Example Domain (showing); (3) Inbox - Messenger"
+real_look, tools._look = tools._look, lambda: "the list"
+assert tools.computer(action="switch", target="messenger tab") == "Switched to (3) Inbox - Messenger (Chrome Beta).\nthe list" and bro[0][3] == 1
+# close: the one tab named, not the window that is titled like it; two that fit, none; in full screen the tabs are hidden, so nothing
+bro[0][2].append(["Example Domain two", "example.com/2"])
+assert "several tabs fit, none was closed" in tools.computer(action="close", target="example") and len(bro[0][2]) == 3
+assert [t.title for _, t in tools._tabs_named("example domain")] == ["Example Domain"]  # its whole title names one
+assert tools.computer(action="close", target="messenger tab") == tools.NO and len(bro[0][2]) == 3  # the mode in Settings is kept to
+old_mode, core.settings["mode"] = core.settings["mode"], "none"
+told = tools.computer(action="close", target="messenger tab")
+core.settings["mode"] = old_mode
+assert told == 'Closed the tab "(3) Inbox - Messenger". Tabs open in that window now: Example Domain (showing); Example Domain two'
+real_tabs, uia.tabs, bro[0][2][0][0] = uia.tabs, lambda h: [], "Film - Google Chrome"
+assert "is in full screen" in tools.computer(action="close", target="film") and len(bro[0][2]) == 2
+uia.tabs = real_tabs
+# a command neither starts nor ends the user's browser
+for command in ("Start-Process chrome", 'Stop-Process -Name "chrome"', "Get-Process msedge | Stop-Process -Force", "taskkill /im brave.exe"):
+    assert tools.run_command(command).startswith("Error: not run."), command
+for command in ("[System.Windows.Forms.SendKeys]::SendWait('^v')", "python -c 'import pyautogui'", "(New-Object -ComObject wscript.shell).SendKeys('x')"):
+    assert "Keys, text and clicks go through computer" in tools.run_command(command), command  # it got round the checks this way on 15 Dec
+assert not tools.BROWSER_COMMAND.search("Get-Process chrome | select StartTime") and not tools.BROWSER_COMMAND.search("Start-Process notepad")
+# the profile chooser and a site's app window aren't the browser: it is started, with the profile used last
+bro[:], opened[:] = [[7, "Chrome Beta", [["Google Chrome", "profile-picker"]], 0, ""]], []
+uia.tabs, real_profiles, tools._profiles = lambda h: [] if h == 7 else real_tabs(h), tools._profiles, lambda name: {"last_used": "Profile 9"}
+core.settings["browser_profile"] = ""
+assert tools.open_chrome().startswith("Opened in Chrome Beta, in a new window") and opened == [["C:/cb/chrome.exe", "--profile-directory=Profile 9"]]
+uia.tabs, tools._profiles = real_tabs, real_profiles
+tools._look, bro[:], opened[:] = real_look, [], []
+core.settings["browser"], core.settings["browser_profile"] = "", ""  # nothing chosen: Chrome, its own last profile
+assert "https://www.google.com/search?q=--kill-switch" in tools.open_chrome(url_or_search="--kill-switch")  # never a flag
+tools.browsers = lambda: {}
+assert tools.open_chrome(url_or_search="example.com") == "Opened in the default browser: https://example.com"
+assert opened == [["C:/c/chrome.exe", "https://www.google.com/search?q=--kill-switch"], ("default", "https://example.com")], opened
+for n, fn in real_web.items():
+    setattr(uia, n, fn)
+screen.press = real_press
 assert tools.youtube(action="play", query=" ").startswith("Error") and tools.youtube(action="dance", query="x").startswith("Error")
 tools._yt_search = lambda query, count: []
 assert tools.youtube(action="search", query="zzz").startswith("Nothing found") and tools.youtube(action="play", query="zzz").startswith("Error")
-os.startfile, tools._yt_search = real_startfile, real_yt
+os.startfile, tools._yt_search, tools.browsers, tools.subprocess.Popen = real_startfile, real_yt, real_browsers, real_popen
 import yt_dlp
+film = core.DOWNLOADS / "Film.f616.mp4"
 class FakeYDL:
     def __init__(self, options):
         self.options = options
     __enter__ = lambda self: self
     __exit__ = lambda self, *exc: None
     def extract_info(self, url, download):
-        for hook in self.options["progress_hooks"]:
-            hook({"status": "downloading", "downloaded_bytes": 60, "total_bytes": 100})
+        for done in (30, 60, 90):
+            for hook in self.options["progress_hooks"]:
+                hook({"status": "downloading", "downloaded_bytes": done, "total_bytes_estimate": 100, "filename": str(film),
+                      "info_dict": {"title": "Film"}})
+            progress.append(tools._job_line(len(tools._jobs), tools._jobs[len(tools._jobs)]))
         return {"title": "Naat"}
     def prepare_filename(self, info):
         return str(core.DOWNLOADS / "Naat.webm")
 def no_video(options):
     raise RuntimeError("Video unavailable")
-events, real_event, real_ydl = [], core.event, yt_dlp.YoutubeDL
+def start(url):
+    tools._jobs[len(tools._jobs) + 1] = {"title": url, "files": set(), "done": 0, "total": 0, "state": "downloading", "stop": threading.Event()}
+    return len(tools._jobs)
+events, progress, real_event, real_ydl = [], [], core.event, yt_dlp.YoutubeDL
 core.event, yt_dlp.YoutubeDL = events.append, FakeYDL
-tools._yt_download("https://youtu.be/xyz", audio=True)
+tools._yt_download("https://youtu.be/xyz", True, start("https://youtu.be/xyz"))
+assert progress[1] == "#1 'Film': downloading file 1 (video and audio come as separate files), 60% of 0 MB"  # an estimate counts too
 yt_dlp.YoutubeDL = no_video
-tools._yt_download("https://youtu.be/gone", audio=False)
-assert events == [f"Download finished: 'Naat' is saved as {core.DOWNLOADS / ('Naat.mp3' if shutil.which('ffmpeg') else 'Naat.webm')}",
-                  "Download failed (https://youtu.be/gone): Video unavailable"]
+tools._yt_download("https://youtu.be/gone", False, start("https://youtu.be/gone"))
+assert events == [f"Download #1 finished: 'Naat' is saved as {core.DOWNLOADS / ('Naat.mp3' if shutil.which('ffmpeg') else 'Naat.webm')}",
+                  "Download #2 failed (https://youtu.be/gone): Video unavailable"]
+assert tools.youtube(action="downloads").startswith("#1 'Film': finished") and "#2 'https://youtu.be/gone': failed" in tools.youtube(action="downloads")
+# cancel: the download stops at its next piece and its unfinished files go, a finished file of the same name stays
+yt_dlp.YoutubeDL, events[:] = FakeYDL, []
+for leftover in (".part", ".ytdl", ".part-Frag3"):
+    (core.DOWNLOADS / f"Film.f616.mp4{leftover}").write_bytes(b"x")
+(core.DOWNLOADS / "Film.mp4").write_bytes(b"done before")
+n = start("https://youtu.be/film")
+assert tools.youtube(action="cancel", query=f"#{n}") == f"Cancelling: #{n}."
+tools._yt_download("https://youtu.be/film", False, n)
+assert sorted(p.name for p in core.DOWNLOADS.glob("Film*")) == ["Film.mp4"] and not events
+assert tools.youtube(action="downloads").endswith(f"#{n} 'https://youtu.be/film': cancelled, its unfinished files deleted")
+assert tools.youtube(action="cancel").startswith("Error: no running download")
+(core.DOWNLOADS / "Film.mp4").unlink()
 core.event, yt_dlp.YoutubeDL = real_event, real_ydl
 
 # web search, in the background through Tavily: its short answer, then the top results
@@ -624,7 +2301,7 @@ core.transcript("jarvis", "Wa alaikum salam")
 assert 7190 < core.away < 7300 and "you:** Salam\n\n" in (core.CHATS / f"{time.strftime('%Y-%m-%d')}.md").read_text(encoding="utf-8")
 
 # events (a reminder due, a download done) wait their turn without stopping the work, and take the turn current when they run;
-# a message overtaken by a newer one is skipped
+# a message overtaken by a newer one goes along with it (nothing said is lost); one overtaken only by a stop word is called off
 api._event("Reminder due now: chai.")
 assert api._inbox.get_nowait() == (None, "Reminder due now: chai.", "event")
 ran, api._turn = [], 7
@@ -635,7 +2312,17 @@ threading.Thread(target=api._worker, daemon=True).start()
 deadline = time.time() + 3
 while len(ran) < 2 and time.time() < deadline:
     time.sleep(0.05)
-assert ran == [(7, "Reminder due now: chai.", "event"), (7, "nayi baat", "user")]
+assert ran == [(7, "Reminder due now: chai.", "event"), (7, "purani baat nayi baat", "user")]
+api._turn = 8
+api._inbox.put((7, "yeh kar do", "user"))  # then "ruko" came (turn 8) and nothing newer waits: not done, and not carried along
+while not api._inbox.empty():
+    time.sleep(0.05)
+time.sleep(0.2)
+api._inbox.put((8, "ab yeh", "user"))
+deadline = time.time() + 3
+while len(ran) < 3 and time.time() < deadline:
+    time.sleep(0.05)
+assert ran[2:] == [(8, "ab yeh", "user")], ran
 api.save_memory("<!-- note -->\r\n- Ali ka birthday 5 May\r\n")  # the Settings page saves what the user typed
 assert api.memory_text() == "<!-- note -->\n- Ali ka birthday 5 May\n"
 
@@ -964,7 +2651,7 @@ print("offline checks passed")
 if LIVE:
     core.KEYS = live_keys
     from PIL import Image, ImageDraw, ImageFont
-    core.confirm = lambda command: not re.search(r"(?i)\b(remove|del|rm|erase|set|new|move|rename|stop|start|invoke|iex|format|out-file)\b|>", command)  # live: read-only commands only
+    core.confirm = lambda command, voice=False: not re.search(r"(?i)\b(remove|del|rm|erase|set|new|move|rename|stop|start|invoke|iex|format|out-file)\b|>", command)  # live: read-only commands only
     a = Agent()
     shown, spoken, lang = a.ask("Mere Downloads folder mein kitni cheezen hain?")
     print("ur ->", shown, "|", spoken)
@@ -994,7 +2681,7 @@ if LIVE:
         print(f"stt live -> {ears.finish() or '(nothing said)'} ({time.time() - start:.1f}s after the end)")
 
     # browser: read, click by number, type; risky mode asks before "Delete"
-    saved_confirm, core.confirm, approve[0], asked[:] = core.confirm, lambda command: asked.append(command) or approve[0], True, []
+    saved_confirm, core.confirm, approve[0], asked[:] = core.confirm, lambda command, voice=False: asked.append(command) or approve[0], True, []
     page = tools._browser()
     page.set_content("<h1>Test page</h1><input placeholder='Name'><button onclick=\"document.title='saved'\">Save</button>"
                      "<button onclick=\"document.title='gone'\">Delete account</button>")

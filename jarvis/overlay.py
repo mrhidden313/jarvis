@@ -2,7 +2,9 @@
 with the step it is on. Its own process; it reads lines on stdin: 'show <step>', 'ok', 'fail', 'hide'. Clicks pass through it, it never
 takes the focus, and screen captures leave it out (so JARVIS's own screenshots don't see it). It quits when JARVIS closes."""
 import ctypes, math, queue, sys, threading, time, tkinter as tk
+from bar import never_active  # this file runs as a program of its own, so its folder is where it imports from
 
+hook = never_active()
 user32 = ctypes.windll.user32
 ctypes.windll.shcore.SetProcessDpiAwareness(2)  # real pixels on every monitor
 KEY = "#010203"  # this colour is see-through

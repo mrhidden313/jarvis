@@ -2,12 +2,12 @@ const $ = (s) => document.querySelector(s);
 const api = () => window.pywebview.api;
 const form = () => $("#settings-form").elements;
 const player = new Audio(), sounds = new AudioContext();
-let confirmId = null, handsfree = false, held = false;
+let confirmId = null, handsfree = false, muted = false, held = false;
 
 function status(value) {  // "raha" or "rahi" as the chosen voice is a man's or a woman's
   const r = form().voice.value === "female" ? "rahi" : "raha";
   return { listening: `Sun ${r} hoon…`, thinking: `Kaam kar ${r} hoon…`, speaking: `Bol ${r} hoon…` }[value]
-    || (handsfree ? `Hands-free · "Jarvis" keh kar bolein` : "Ready · Space daba kar bolein");
+    || (!handsfree ? "Ready · Space daba kar bolein" : muted ? `Mute · sun nahi ${r} hoon` : "Hands-free · seedha bolein");
 }
 
 function chirp(from, to) {  // a short sci-fi blip, made on the spot: no sound files
@@ -21,9 +21,12 @@ function chirp(from, to) {  // a short sci-fi blip, made on the spot: no sound f
   o.stop(t + 0.15);
 }
 
-function setState(value) {
+function setState(value, quiet) {
   const was = document.body.dataset.state;
-  if (value === "listening" && was !== "listening") chirp(520, 880);  // listening now
+  if (value === "listening" && was !== "listening") {  // listening now
+    player.pause();
+    if (!quiet) chirp(520, 880);  // quiet: the user is already talking over JARVIS
+  }
   if (value === "thinking" && (was === "listening" || was === "idle")) chirp(880, 520);  // heard you, on it
   document.body.dataset.state = value;
   $("#status").textContent = status(value);
@@ -49,9 +52,9 @@ window.onJarvis = (e) => ({
   log: () => add($("#log"), `line k-${e.kind}`, `${e.t}  ${e.kind.padEnd(6)} ${e.msg}`),
   message: () => { add($("#chat"), `msg ${e.role}`, e.text); subtitle(e.role, e.text); },
   hearing: () => subtitle("user", e.text),  // the words so far, while the user is still speaking
-  state: () => setState(e.value),
+  state: () => setState(e.value, e.quiet),
   level: () => e.mic && document.body.dataset.state === "speaking" || document.body.style.setProperty("--level", e.value),  // loudness 0-1 heard or spoken; its own voice wins over the mic
-  memory: () => { if (!memoryDirty) loadMemory(); },  // JARVIS saved something: show it, unless the user is editing
+  memory: () => { if (!memoryDirty) loadMemory(); else loadNotes(); },  // JARVIS saved something: show it, unless the user is editing
   reminders: loadReminders,
   worker: () => onWorker(e),
   speak: () => {
@@ -59,6 +62,8 @@ window.onJarvis = (e) => ({
     player.play().then(() => setState("speaking"), done);
   },
   confirm: () => { confirmId = e.id; $("#cmd").textContent = e.command; $("#confirm").showModal(); },
+  confirmed: () => $("#confirm").close(),  // answered by voice, or too late
+  mute: () => { muted = e.on; showMute(); },  // pressed on the mini bar
 })[e.event]();
 
 function done() {
@@ -79,17 +84,27 @@ $("#ask").onsubmit = (ev) => {
 };
 
 // push-to-talk: hold Space (outside the text box) or the mic button, talk, let go
-function talk(down) {
+function talk(down, by) {
   if (down === held || handsfree) return;  // hands-free is already listening; a paused reply would also leave it waiting for played()
   held = down;
-  if (down) player.pause();
-  api().ptt(down, Date.now());
+  api().ptt(down, Date.now(), by);
 }
 const typing = () => document.activeElement.matches("input, textarea") || document.querySelector("dialog[open]") || !$("#settings").hidden;
-addEventListener("keydown", (ev) => { if (ev.code === "Space" && !typing()) { ev.preventDefault(); if (!ev.repeat) talk(true); } });
+addEventListener("keydown", (ev) => { if (ev.code === "Space" && !typing()) { ev.preventDefault(); if (!ev.repeat) talk(true, "Space"); } });
 addEventListener("keyup", (ev) => { if (ev.code === "Space" && held) { ev.preventDefault(); talk(false); } });
-$("#mic").onpointerdown = (ev) => { $("#mic").setPointerCapture(ev.pointerId); talk(true); };
+$("#mic").onpointerdown = (ev) => { $("#mic").setPointerCapture(ev.pointerId); talk(true, "Mic button"); };
 $("#mic").onpointerup = () => talk(false);
+addEventListener("blur", () => { if (held) talk(false); });  // another window took the keyboard: the release would never come here
+
+// hands-free: the Mute button closes the mic until it is pressed again
+function showMute() {
+  $("#mute").hidden = !handsfree;
+  $("#mute").textContent = muted ? "🔇 Unmute" : "🎤 Mute";
+  $("#mute").title = muted ? "Mic band hai. Dabayein to phir sunega" : "Mic band karein: kuch nahi sunega";
+  $("#mute").classList.toggle("on", muted);
+  setState(document.body.dataset.state);
+}
+$("#mute").onclick = () => { muted = !muted; api().mute(muted); showMute(); };
 
 $("#reset").onclick = () => { $("#chat").replaceChildren(); subtitle("", ""); api().reset(); };
 $("#toggle-chat").onclick = $("#show-chat").onclick = () => {
@@ -107,12 +122,18 @@ function renderTools(tools) {
 function showTab(name) {
   document.querySelectorAll(".tabs button").forEach((b) => b.setAttribute("aria-selected", b.dataset.tab === name));
   document.querySelectorAll(".pane").forEach((p) => { p.hidden = p.dataset.pane !== name; });
-  if (name === "memory" && !memoryDirty) loadMemory();
+  if (name === "memory") memoryDirty ? loadNotes() : loadMemory();
   if (name === "reminders") loadReminders();
   if (name === "worker") loadWorker();
+  if (name === "general") loadAudio();
+  if (name === "aware") loadAware(true);
 }
 document.querySelectorAll(".tabs button").forEach((b) => { b.onclick = () => showTab(b.dataset.tab); });
-$("#open-settings").onclick = () => { $("#settings").hidden = false; document.querySelector(".tabs [aria-selected=true]").focus(); };
+$("#open-settings").onclick = () => {
+  $("#settings").hidden = false;
+  document.querySelector(".tabs [aria-selected=true]").focus();
+  if (!$("[data-pane=general]").hidden) loadAudio();  // the mic or speaker may have changed
+};
 const closeSettings = () => { $("#settings").hidden = true; $("#open-settings").focus(); };
 $("#close-settings").onclick = closeSettings;
 addEventListener("keydown", (ev) => { if (ev.key === "Escape" && !$("#settings").hidden && !document.querySelector("dialog[open]")) closeSettings(); });
@@ -121,7 +142,11 @@ $("#settings-form").onsubmit = (ev) => ev.preventDefault();
 $("#settings-form").onchange = async (ev) => {
   const el = ev.target;
   if (!el.name) return;  // the memory box saves with its own button
-  if (el.name === "computer" && el.checked && !confirm("Computer use on karein?\n\nJARVIS aap ka mouse aur keyboard chala sakega, aur screen ki tasveer samajhne ke liye Google Gemini ko jayegi.\nRokne ke liye mouse hilayein ya \"Jarvis ruko\" bolein.")) {
+  if (el.name === "computer" && el.checked && !confirm("Computer use on karein?\n\nJARVIS aap ka mouse aur keyboard chala sakega. Samne wali window par likha text (aur zaroorat par screen ki tasveer) samajhne ke liye Google Gemini ko jayega.\nAap mouse hilayein to JARVIS us ke rukne ka intezaar karta hai; rokne ke liye \"ruko\" bolein.")) {
+    el.checked = false;
+    return;
+  }
+  if (el.name === "aware_cloud" && el.checked && !confirm("Window ka text Gemini ko bhejne ki ijazat dein?\n\nJo apps aap ne likhi hain, un ki samne wali window ka text (messages, pages, jo bhi us waqt khula ho) Google Gemini ko jayega.\nPasswords aur keys pehle hata di jati hain, baqi text waise hi jata hai.")) {
     el.checked = false;
     return;
   }
@@ -133,10 +158,119 @@ $("#settings-form").onchange = async (ev) => {
   const value = el.type === "checkbox" ? el.checked : el.value;
   await api().set(el.name, value);
   if (el.name === "brain") await loadWorker();
+  if (el.name === "browser") {  // another browser has other profiles: start on its own choice
+    await api().set("browser_profile", "");
+    await loadBrowsers();
+  }
+  if (["echo", "vad", "turn", "bar"].includes(el.name)) await loadAudio();
+  if (el.name.startsWith("aware")) await loadAware();
   if (el.name === "name") showName(value.trim());
-  if (el.name === "handsfree") handsfree = value;
-  if (el.name === "handsfree" || el.name === "voice") setState(document.body.dataset.state);  // status words follow the voice too
+  if (el.name === "handsfree") { handsfree = value; muted = false; }
+  if (el.name === "handsfree" || el.name === "voice") showMute();  // status words follow the voice too
   if (el.closest(".feature") || el.name === "worker") renderTools((await api().setup()).tools);  // a feature switched off takes its tool away
+};
+
+// Settings > Aam > Browser: the browsers on this PC and the chosen one's profiles
+async function loadBrowsers() {
+  const list = await api().browsers(), s = await api().setup(), f = form();
+  const names = Object.keys(list), chosen = names.includes(s.browser) ? s.browser : names[0] || "";
+  f.browser.replaceChildren(...(names.length ? names.map((n) => new Option(n, n)) : [new Option("Koi browser nahi mila: Windows ka default", "")]));
+  f.browser.value = chosen;
+  f.browser_profile.replaceChildren(new Option("Browser ki apni (aakhri istemal wali)", ""),
+    ...(list[chosen] || []).map(([dir, label]) => new Option(label || dir, dir)));
+  f.browser_profile.value = s.browser_profile;
+}
+
+// Settings > Aam > Echo cancellation and speech detection: status, the devices Windows uses now, and the echo test
+async function loadAudio() {
+  if (!catching) loadHotkey();
+  const s = await api().echo_status(), where = `Mic: ${s.mic} · Speaker: ${s.speaker}`;
+  $("#echo-status").textContent = !s.ready ? `⚠️ Package nahi chala (${s.missing}): mic pehle ki tarah, bina echo cancellation. ${where}`
+    : s.on ? `✅ Chal rahi hai · ${where}` : `Band · ${where}`;
+  if (s.test) $("#echo-result").textContent = `Pichhla test (${s.test.at}): ${s.test.text}`;
+  const v = await api().vad_status();
+  $("#vad-status").textContent = !v.ready ? `⚠️ Silero nahi chala (${v.problem}): purana volume wala tareeqa chal raha hai`
+    : v.on ? "✅ Silero chal raha hai" : "Band: purana volume wala tareeqa";
+  const t = await api().turn_status();
+  $("#turn-status").textContent = !t.ready ? `⚠️ Smart Turn nahi chala (${t.problem}): 0.9 second khamoshi wala tareeqa chal raha hai`
+    : t.on ? "✅ Smart Turn chal raha hai" : "Band: 0.9 second khamoshi wala tareeqa";
+  const b = await api().bar_status();
+  $("#bar-status").textContent = !b.on ? "Band" : b.call ? `✅ On · abhi call chal rahi hai (${b.call})` : "✅ On: window minimize karein to nazar aayegi";
+  $("#bar-reset").disabled = !b.moved;
+}
+$("#bar-reset").onclick = async () => { await api().set("bar_at", null); loadAudio(); };
+$("#echo-test").onclick = async () => {
+  const button = $("#echo-test");
+  button.disabled = true;
+  $("#echo-result").textContent = "Test chal raha hai…";
+  try {
+    $("#echo-result").textContent = (await api().echo_test()).text;
+  } finally {
+    button.disabled = false;
+  }
+};
+
+// Settings > Aam > Global shortcut: the key that works in every app
+const MODIFIERS = { Control: "ctrl", Alt: "alt", Shift: "shift", Meta: "win" };
+let catching = false;  // waiting for the user to press the new key
+function showHotkey(h, text) {
+  $("#hotkey-on").checked = h.on;
+  $("#hotkey-key").textContent = h.key || "koi nahi";
+  $("#hotkey-status").textContent = h.error ? `⚠️ ${h.error}` : text || (h.on ? "✅ Tayyar" : "Band");
+}
+const loadHotkey = async (...change) => showHotkey(await api().hotkey(...change));
+function stopCatching(combo) {
+  if (!catching) return;
+  catching = false;
+  $("#hotkey-change").textContent = "Key badlein";
+  combo ? loadHotkey(combo, true) : loadHotkey();
+}
+$("#hotkey-on").onchange = () => loadHotkey(null, $("#hotkey-on").checked);
+$("#hotkey-reset").onclick = () => loadHotkey("f9", true);
+$("#hotkey-clear").onclick = () => loadHotkey("", false);
+$("#hotkey-change").onclick = async () => {
+  if (catching) return stopCatching();
+  await api().hotkey_free();
+  catching = true;
+  $("#hotkey-change").textContent = "Ab nayi key dabayein… (Esc = rehne dein)";
+};
+$("#hotkey-change").onblur = () => stopCatching();
+addEventListener("keydown", (ev) => {
+  if (!catching) return;
+  ev.preventDefault();
+  ev.stopImmediatePropagation();  // Esc would close the Settings, Space would press the button
+  if (ev.key in MODIFIERS) return;
+  const mods = ["ctrl", "alt", "shift", "win"].filter((m, i) => [ev.ctrlKey, ev.altKey, ev.shiftKey, ev.metaKey][i]);
+  stopCatching(ev.code === "Escape" ? "" : [...mods, ev.code.replace(/^(Key|Digit)/, "").toLowerCase()].join("+"));
+}, true);
+$("#hotkey-test").onclick = async () => {
+  const h = await api().hotkey();
+  if (h.error || !h.on) return showHotkey(h);
+  $("#hotkey-test").disabled = true;
+  $("#hotkey-status").textContent = `${h.key} daba kar chhorein, chahein to kisi aur app mein ja kar…`;
+  showHotkey(h, await api().hotkey_test());
+  $("#hotkey-test").disabled = false;
+};
+
+// Settings > Awareness: what JARVIS says by itself
+async function loadAware(opened) {
+  const a = await api().aware_status();
+  $("#aware-status").textContent = !a.on ? "Band: kuch nahi dekha ja raha"
+    : `${a.silent ? `🤫 On, magar abhi chup: ${a.silent}` : "✅ On"} · aaj ${a.count}/${a.limit} baatein${a.reads ? `, ${a.reads} dafa window parhi` : ""}`;
+  $("#aware-hour").disabled = $("#aware-day").disabled = !a.on || a.paused;
+  $("#aware-resume").disabled = !a.on || !a.paused;
+  $("#aware-list").replaceChildren(...a.recent.map(([when, why]) => row([["when", when], ["what", why]], [])));
+  if (!a.recent.length) $("#aware-list").innerHTML = '<li class="empty">Abhi tak khud se kuch nahi kaha.</li>';
+  if (opened) $("#aware-apps").replaceChildren(...(await api().aware_open()).map((n) => new Option(n, n)));
+}
+for (const [id, minutes] of [["hour", 60], ["day", 1440], ["resume", 0]]) $(`#aware-${id}`).onclick = async () => { await api().aware_pause(minutes); loadAware(); };
+$("#aware-reset").onclick = async () => { await api().aware_reset(); loadAware(); };
+for (const [id, name] of [["skip", "aware_skip"], ["look", "aware_apps"]]) $(`#aware-add-${id}`).onclick = async () => {
+  const app = $("#aware-apps").value, box = form()[name], has = box.value.split(",").map((w) => w.trim()).filter(Boolean);
+  if (!app || has.includes(app)) return;
+  box.value = [...has, app].join(", ");
+  await api().set(name, box.value);
+  loadAware();
 };
 
 // Settings > Antigravity: the brain, and the background worker on its two backends
@@ -247,12 +381,66 @@ async function loadMemory() {
   $("#memory-text").value = await api().memory_text();
   memoryDirty = false;
   $("#memory-status").textContent = "";
+  await loadNotes();
 }
+
+// Settings > Memory: contradictions, topic notes, reviews and backups
+function row(parts, buttons) {
+  const li = document.createElement("li");
+  for (const [cls, text] of parts) { const s = document.createElement("span"); s.className = cls; s.textContent = text; li.append(s); }
+  for (const [label, title, act] of buttons) {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "ghost"; b.textContent = label; b.title = b.ariaLabel = title;
+    b.onclick = async () => { await act(); memoryDirty ? loadNotes() : loadMemory(); };
+    li.append(b);
+  }
+  return li;
+}
+async function loadNotes() {
+  const m = await api().memory_status();
+  $("#doubts").hidden = !m.conflicts.length;
+  $("#doubt-list").replaceChildren(...m.conflicts.map((c) => row([["what", `1) ${c.a}\n2) ${c.b}\n${c.why}`]], [
+    ["1 sahi", "Pehli baat sahi hai, doosri hata dein", () => api().memory_settle(c.a, c.b, "a")],
+    ["2 sahi", "Doosri baat sahi hai, pehli hata dein", () => api().memory_settle(c.a, c.b, "b")],
+    ["Dono", "Dono rehne dein", () => api().memory_settle(c.a, c.b, "both")]])));
+  $("#note-list").replaceChildren(...m.notes.map((n) => row([["when", n.updated], ["what", `${n.title}\n${n.about}`]], [
+    ["📂", `"${n.title}" kholein`, () => api().open_folder(`Memory/${n.file}`)],
+    [n.pinned ? "📌 Laga hai" : "📌", n.pinned ? "Pin hatayein: JARVIS phir se badal sakega" : "Pin: JARVIS khud na badle", () => api().memory_pin(n.file)],
+    ["✕", `"${n.title}" mitayein`, () => confirm(`"${n.title}" mita dun? Backup mein rahega.`) && api().memory_delete(n.file)]])));
+  if (!m.notes.length) $("#note-list").innerHTML = '<li class="empty">Abhi koi topic note nahi. Kisi project ya research par baat karne ke baad yahan banta hai.</li>';
+  $("#backup-list").replaceChildren(...m.backups.map(([name, label]) => new Option(label, name)));
+  for (const id of ["memory-undo", "backup-restore", "backup-clear"]) $(`#${id}`).disabled = !m.backups.length;
+  $("#review-status").textContent = `Aaj ${m.used} review hue. ${m.last ? `Aakhri: ${m.last}` : "Abhi tak koi review nahi hua."}`;
+}
+$("#review-now").onclick = async () => {
+  const button = $("#review-now");
+  button.disabled = true;
+  $("#review-status").textContent = "Review chal raha hai…";
+  const said = await api().memory_review();
+  if (!memoryDirty) await loadMemory(); else await loadNotes();
+  $("#review-status").textContent = said;
+  button.disabled = false;
+};
+for (const [id, ask, act] of [
+  ["memory-undo", "Aakhri tabdeeli wapas lun?", () => api().memory_restore("")],
+  ["backup-restore", "Memory aur notes is backup jaise kar dun? Abhi wali halat ka bhi backup ban jayega.", () => api().memory_restore($("#backup-list").value)],
+  ["backup-clear", "Sab backups hamesha ke liye mita dun?", () => api().memory_clear_backups()]])
+  $(`#${id}`).onclick = async () => {
+    if (!confirm(ask)) return;
+    const said = await act();
+    await loadMemory();
+    $("#backup-status").textContent = said || "✓ Backups mita diye";
+  };
 $("#memory-text").oninput = () => { memoryDirty = true; $("#memory-status").textContent = "Save nahi hua…"; };
 $("#memory-reload").onclick = loadMemory;
 $("#memory-save").onclick = async () => {
-  await api().save_memory($("#memory-text").value);
+  const odd = await api().save_memory($("#memory-text").value);
+  if (odd) {
+    if (!confirm(`Is line mein password ya koi raaz lagta hai:\n\n${odd}\n\nAisi cheez [SECRET] aur [/SECRET] ke beech likhein, warna yeh har baat ke sath Google ko jati hai. Phir bhi aise hi save karun?`)) return;
+    await api().save_memory($("#memory-text").value, true);
+  }
   memoryDirty = false;
+  await loadNotes();
   $("#memory-status").textContent = "✓ Save ho gaya";
 };
 
@@ -278,9 +466,19 @@ window.addEventListener("pywebviewready", async () => {
   showName(s.name);
   f.voice.value = s.voice;
   f.handsfree.checked = handsfree = s.handsfree;
+  muted = s.muted;
+  f.echo.checked = s.echo;
+  f.vad.checked = s.vad;
+  f.vad_level.value = s.vad_level;
+  f.turn.checked = s.turn;
+  f.turn_wait.value = s.turn_wait;
+  for (const key of ["memory_review", "memory_model", "memory_limit", "bar_call", "aware_from", "aware_to", "aware_often", "aware_limit", "aware_skip", "aware_apps"]) f[key].value = s[key];
+  for (const key of ["bar", "bar_top", "aware", "aware_brief", "aware_window", "aware_cloud", "aware_keep"]) f[key].checked = s[key];
+  loadBrowsers();
   for (const key of ["memory", "search", "reminders", "youtube", "computer"]) f[key].checked = s[key];
   $("#folder").textContent = s.folder;
   setState("idle");
+  showMute();
   if (localStorage.chat) document.body.classList.add("nochat");
   renderTools(s.tools);
 });
