@@ -52,6 +52,17 @@
     </form>
   </dialog>
 
+  <dialog id="password">
+    <form method="dialog" autocomplete="off">
+      <p>🔒 <b id="password-name"></b></p>
+      <p id="password-why"></p>
+      <div class="secret-row"><input id="password-value" type="password" autocomplete="off" aria-labelledby="password-name"><button type="button" id="password-eye" class="ghost" aria-label="Likha hua dikhao" title="Likha hua dikhao">👁</button></div>
+      <label><input type="checkbox" id="password-keep"> Yaad rakho, sirf is PC par</label>
+      <small>Yahan likha hua AI ko nahi jata. JARVIS ise na bolega, na chat mein likhega. Agar bol kar batayen, to awaz samajhne ke liye Google tak jati hai.</small>
+      <div class="row"><button type="button" id="password-no" class="ghost">Rehne dein</button><button value="yes">Laga do</button></div>
+    </form>
+  </dialog>
+
   <section id="settings" class="page" hidden aria-label="Settings">
     <header class="page-bar">
       <h2>Settings</h2>
@@ -66,6 +77,8 @@
         <button role="tab" data-tab="reminders" aria-selected="false">⏰ Reminders</button>
         <button role="tab" data-tab="aware" aria-selected="false">👁️ Awareness</button>
         <button role="tab" data-tab="safety" aria-selected="false">🛡️ Hifazat</button>
+        <button role="tab" data-tab="history" aria-selected="false">💬 Baat-cheet</button>
+        <button role="tab" data-tab="stop" aria-selected="false">✋ Rokna aur ijazat</button>
       </nav>
       <form id="settings-form" class="panes" autocomplete="off">
         <div class="pane" data-pane="general" role="tabpanel">
@@ -218,7 +231,8 @@
               <details><summary>Tafseel aur khatre</summary><ul>
                 <li>Woh desktop apps jahan baqi tools nahi pohanchte: buttons, menus, forms aur dialogs.</li>
                 <li>Kaam ke dauran screen ke kinare narangi chamakte hain aur upar har qadam dikhta hai.</li>
-                <li>Rokna: mouse hilayein (JARVIS agla qadam nahi uthata aur aap se poochhta hai) ya "Jarvis ruko" bolein.</li>
+                <li>Foran rokna: Esc dabayein ya "Jarvis ruko" bolein. Mouse hilayein to JARVIS aap ke rukne ka intezar karta hai.</li>
+                <li>Kaun si apps mein chale aur kab poochhe: "Rokna aur ijazat" tab.</li>
                 <li>Khatra: ghalat click ho sakta hai. Send / Delete / Buy jaise button pe Hifazat mode ke mutabiq poochhta hai.</li>
                 <li>Screen ki tasveer samajhne ke liye Google Gemini ko jaati hai. Private cheezein khuli hon to on na karein.</li></ul></details>
             </article>
@@ -407,6 +421,67 @@
             <label><input type="radio" name="mode" value="all"> Har kaam pe poochho</label>
             <label><input type="radio" name="mode" value="risky"> Sirf khatarnak kaam pe (delete, badalna, kharidna, bhejna)</label>
             <label><input type="radio" name="mode" value="none"> Kabhi mat poochho (poori ijazat)</label>
+          </fieldset>
+        </div>
+
+        <div class="pane" data-pane="history" role="tabpanel" hidden>
+          <h3>Baat-cheet</h3>
+          <p class="lead">Har baat-cheet ki apni file hai: kya kaha gaya, aur JARVIS ne kya qadam uthaye aur un ka nateeja. "Pichhli dafa logo ka kya tay hua tha?" poochhein to JARVIS khud yahan dekh kar jawab deta hai.</p>
+          <label class="field"><span>Dhoondein (Roman, Urdu ya Hindi, spelling jaisi bhi ho)</span><input id="history-words" aria-label="Baat-cheet mein dhoondein"></label>
+          <ul id="history-list"></ul>
+          <fieldset>
+            <legend>Private baat-cheet</legend>
+            <small>On ho to jo kaha jaye woh kahin save nahi hota: na file, na log, na memory. Band karne par JARVIS use bhool jata hai. Samajhne ke liye baat phir bhi Google Gemini ko jati hai.</small>
+            <div><button type="button" id="private" class="ghost">🔒 Private shuru karein</button></div>
+          </fieldset>
+          <fieldset>
+            <legend>Record</legend>
+            <label><input type="checkbox" name="history"> Baat-cheet save karo</label>
+            <label><input type="checkbox" name="history_search"> JARVIS purani baat-cheet mein khud dekh sakta hai</label>
+            <label><input type="checkbox" name="history_recall"> Dobara chalne par wahin se jaari rakho, aur aakhri baat-cheeton ke naam yaad rakho</label>
+            <label class="field"><span>Kitna arsa rakhein</span>
+              <select name="history_keep" aria-label="Baat-cheet kitna arsa rakhein">
+                <option value="0">Hamesha (default)</option><option value="24">2 saal</option><option value="12">1 saal</option><option value="6">6 mahine</option><option value="3">3 mahine</option>
+              </select></label>
+            <small>Nayi baat-cheet ＋ dabane par, ya 3 ghante khamoshi ke baad shuru hoti hai. Files is PC par hi rehti hain: JARVIS Home › Chats. Jo hissa JARVIS jawab ke liye parhta hai woh Google Gemini ko jata hai.</small>
+          </fieldset>
+        </div>
+
+        <div class="pane" data-pane="stop" role="tabpanel" hidden>
+          <h3>Rokna aur ijazat</h3>
+          <p class="lead">Abhi kya chal raha hai. Ek kaam rokein, baqi chalte rahenge.</p>
+          <ul id="running-list"></ul>
+          <div class="row"><button type="button" id="stop-all" class="ghost">🛑 Sab rokein</button></div>
+          <fieldset>
+            <legend>Bol kar ya key se rokna</legend>
+            <small><b>Esc</b>: jab JARVIS mouse aur keyboard chala raha ho, kisi bhi app mein Esc dabayein. Woh foran haath utha leta hai.</small>
+            <small><b>"Ruko"</b>: abhi wala kaam aur awaaz band, peeche ke kaam jaari. <b>"Chup"</b>: kaam ke dauran sirf awaaz band, kaam jaari. <b>"Sab kaam rok do"</b>: peeche ke kaam aur downloads bhi. Jo ho chuka ho woh wapas nahi hota.</small>
+          </fieldset>
+          <fieldset>
+            <legend>Hands-free</legend>
+            <label><input type="checkbox" name="interrupt"> JARVIS bol raha ho aur main bolun to woh chup ho jaye</label>
+            <small>Band ho to JARVIS apni baat poori karta hai, phir aap ki sunta hai. "Ruko" phir bhi chalta hai.</small>
+            <label class="field"><span>"Jarvis" kehna kab zaroori hai</span>
+              <select name="wake" aria-label="Jarvis kehna kab zaroori hai">
+                <option value="never">Kabhi nahi: har baat suno (default)</option>
+                <option value="talking">Sirf jab JARVIS bol raha ya kaam kar raha ho</option>
+                <option value="always">Hamesha, siwaye JARVIS ki baat ke fauran baad (15 second)</option>
+              </select></label>
+          </fieldset>
+          <fieldset>
+            <legend>Computer use ki hadd</legend>
+            <label class="field"><span>Kin apps mein mouse aur keyboard chala sakta hai</span>
+              <select name="computer_scope" aria-label="Computer use kin apps mein">
+                <option value="all">Sab apps (default)</option><option value="except">Sab, siwaye neeche wali</option><option value="only">Sirf neeche wali</option>
+              </select></label>
+            <label class="field"><span>Apps ke naam, comma ke saath</span><input name="computer_apps" aria-label="Apps ke naam"></label>
+            <label class="field"><span>Abhi khuli apps mein se chunein</span><select id="computer-open" aria-label="Khuli apps"></select></label>
+            <div><button type="button" id="computer-add" class="ghost">＋ Naam mein shamil karein</button></div>
+            <label class="field"><span>Screen par kab poochhe</span>
+              <select name="computer_ask" aria-label="Computer use mein kab poochhe">
+                <option value="mode">Hifazat tab ke mutabiq (default)</option><option value="send">Bhejne, kharidne aur mitane se pehle hamesha</option><option value="all">Har click aur typing se pehle</option>
+              </select></label>
+            <small>Mana ki hui app ki window JARVIS na parhta hai na us mein kuch dabata hai, aur screen ki tasveer mein woh kaali hoti hai. Yeh hadd mouse, keyboard aur screen dekhne par hai, files aur commands par nahi.</small>
           </fieldset>
         </div>
       </form>

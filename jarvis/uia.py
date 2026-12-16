@@ -419,6 +419,23 @@ def focus(hwnd):
 TEXT_MAX = 200_000  # characters: a longer document is not read back
 
 
+def place(hwnd):
+    """Where a window is on the desktop, in pixels."""
+    r = wintypes.RECT()
+    user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(r))
+    return r.left, r.top, r.right, r.bottom
+
+
+def monitor(hwnd):
+    """Where the monitor is that shows (most of) this window, in pixels of the desktop."""
+    class Info(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("whole", wintypes.RECT), ("work", wintypes.RECT), ("flags", wintypes.DWORD)]
+    info = Info(ctypes.sizeof(Info))
+    user32.MonitorFromWindow.restype = wintypes.HMONITOR
+    user32.GetMonitorInfoW(wintypes.HMONITOR(user32.MonitorFromWindow(wintypes.HWND(hwnd), 2)), ctypes.byref(info))  # 2: the nearest one
+    return info.whole.left, info.whole.top, info.whole.right, info.whole.bottom
+
+
 def pointer_over(hwnd):
     """Whether the mouse is over this window, so that its wheel turns there."""
     at = wintypes.POINT()
@@ -427,9 +444,8 @@ def pointer_over(hwnd):
 
 
 def middle(hwnd):
-    r = wintypes.RECT()
-    user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(r))
-    return fraction((r.left + r.right) / 2, (r.top + r.bottom) / 2)
+    left, top, right, bottom = place(hwnd)
+    return fraction((left + right) / 2, (top + bottom) / 2)
 
 
 def typing_secret():
@@ -443,6 +459,8 @@ def typing_secret():
 
 def com():
     """comtypes, with COM running on this thread."""
+    # real pixels on every monitor, whatever its scaling: the window's own library only asks for those of the main one
+    user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
     sys.coinit_flags = 0  # comtypes starts COM on import; multithreaded suits UI Automation
     try:
         import comtypes

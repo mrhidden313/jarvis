@@ -25,7 +25,7 @@ edge = canvas.create_rectangle(EDGE // 2, EDGE // 2, w - EDGE // 2, h - EDGE // 
 card = canvas.create_rectangle(0, 0, 0, 0, fill="#10131a", outline="#d97757", width=2)
 title = canvas.create_text(w // 2, 22, text="JARVIS · screen par kaam", fill="#d97757", font=("Segoe UI Semibold", 11))
 step = canvas.create_text(w // 2, 46, text="", fill="#e7e9ee", font=("Segoe UI", 11))
-hint = canvas.create_text(w // 2, 68, text="Rokne ke liye mouse hilayein ya \"Jarvis ruko\" bolein", fill="#8b93a7", font=("Segoe UI", 9))
+hint = canvas.create_text(w // 2, 68, text="Rokne ke liye Esc dabayein ya \"Jarvis ruko\" bolein", fill="#8b93a7", font=("Segoe UI", 9))
 state = {"colour": ACCENT, "until": 0.0}
 inbox = queue.Queue()  # lines from stdin; only the Tk thread touches the window
 

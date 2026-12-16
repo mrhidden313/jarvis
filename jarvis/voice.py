@@ -117,6 +117,36 @@ def stops_first(text):
     return bool(STOP_FIRST.match(" ".join(_uncalled(_words(text))[0])))
 
 
+# an order to stop everything at once, the background jobs and downloads too: "sab kaam rok do", "stop everything". "Sab band karo" without
+# "kaam" is none: the windows or the lights may be meant
+ALL = frozenset("sab sabhi saare sare saray saara sara tamam everything all سب سبھی سارے سارا تمام सब सभी सारे सारा तमाम".split())
+JOBS = frozenset("kaam kaamon kam work jobs tasks کام کاموں काम कामों".split())
+HALTS = re.compile(r"rok\w*|ruk\w*|stop\w*|cancel\w*|روک\S*|رک\S*|رکو|کینسل|سٹاپ|اسٹاپ|रोक\S*|रुक\S*|कैंसिल|स्टॉप", re.I)
+CLOSES = frozenset("band بند बंद".split())
+NEVER = frozenset("mat na مت نہ मत ना".split())
+# only JARVIS's voice: "chup ho jao", "apni awaaz band karo", "bolna band karo"; its work goes on
+HUSH = re.compile(r"(?:(?:apni|اپنی|अपनी)\s)?(?:(?:awaa?z|bolna|آواز|بولنا|आवाज़?|बोलना)\s(?:band|بند|बंद)|chup\w*|khamosh\w*|quiet|hush|چپ|خاموش\S*|चुप|ख़?ामोश)(?=\s|$)", re.I)
+
+
+def stops_all(text):
+    """An order to end everything that runs, and nothing else."""
+    words = _uncalled(_words(text))[0]
+    halts = any(HALTS.fullmatch(w) for w in words) or not CLOSES.isdisjoint(words) and not JOBS.isdisjoint(words)
+    return halts and not ALL.isdisjoint(words) and NEVER.isdisjoint(words) and all(
+        w in STOP_TAIL or w in ALL or w in JOBS or w in CLOSES or HALTS.fullmatch(w) or w in ("ko", "ke", "کو", "को") for w in words)
+
+
+def hushes(text):
+    """An order to JARVIS to be quiet, and nothing else."""
+    words = " ".join(_uncalled(_words(text))[0])
+    return bool(m := HUSH.match(words)) and all(w in STOP_TAIL for w in words[m.end():].split())
+
+
+def named(text):
+    """Whether JARVIS is called by name, also by what the ears make of it at the start."""
+    return bool(WAKE.search(text)) or _uncalled(_words(text))[1] > 0
+
+
 def is_stop(text):
     """An order to stop and nothing else ("Jarvis ruko", "bas karo"), not a message that happens to start with "bas"."""
     words, heard = _uncalled(_words(text))

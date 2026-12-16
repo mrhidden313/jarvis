@@ -638,6 +638,23 @@ def _job(key):
     return _jobs.get(key if key.startswith("w") else f"w{key}")
 
 
+def _meant(key):
+    """(the job meant by an id, by words of its goal, or by nothing while only one runs; why none, in words for the brain)."""
+    if job := _job(key):
+        return job, ""
+    live = [j for j in _jobs.values() if j["status"] in LIVE]
+    wanted = re.findall(r"\w+", key.lower())
+    if re.fullmatch(r"\s*w?\d+\s*", key, re.I):
+        return None, f"Error: there is no job {key}. Use status to see the jobs."
+    for jobs in (live, [j for j in _jobs.values() if j["status"] not in LIVE] if wanted else []):  # what runs is meant before what is done
+        fit = [j for j in jobs if all(w in j["goal"].lower() for w in wanted)]
+        if len(fit) == 1:
+            return fit[0], ""
+        if fit:
+            return None, "Error: nothing was done, several jobs fit: " + "; ".join(f"{j['id']} ({j['goal'][:80]})" for j in fit[:8]) + ". Ask the user which one."
+    return None, f"Error: no job fits '{key}'. Use status to see the jobs." if wanted else "Error: no job is running."
+
+
 def start(goal, context="", done_when="", folder="", effort="", backend=""):
     goal, effort = " ".join(goal.split()), (effort or core.settings.get("worker_effort") or "low").strip().lower()
     backend = backend.strip().lower()
@@ -678,9 +695,9 @@ def start(goal, context="", done_when="", folder="", effort="", backend=""):
 
 
 def message(key, text):
-    job, text = _job(key), text.strip()
+    (job, none), text = _meant(key), text.strip()
     if not job:
-        return f"Error: there is no job {key}. Use status to see the jobs."
+        return none
     if not text:
         return "Error: the message is empty."
     if job["status"] == "starting":
@@ -701,9 +718,9 @@ def message(key, text):
 
 
 def cancel(key):
-    job = _job(key)
+    job, none = _meant(key)
     if not job:
-        return f"Error: there is no job {key}."
+        return none
     with _lock:
         if job["status"] not in LIVE:
             return f"Job {job['id']} is not running ({job['status']})."

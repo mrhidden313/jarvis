@@ -66,6 +66,12 @@ if LOG.exists() and LOG.stat().st_size > 2_000_000:
 # day. Three permissions of their own: window = read the text of a window, of the apps named in apps only; cloud = send that text to Gemini;
 # keep = write the remarks into the chats.
 # muted: the Mute button of hands-free; kept, so that a restart never opens a mic the user closed (15 Dec: it heard a song and played it).
+# history: keep transcripts of the conversations; history_search: JARVIS may look things up in them; history_recall: it goes on after a restart where
+# it was and knows the latest ones by name; history_keep: months after which they are deleted, 0 = never. private: nothing is kept of what is said now.
+# interrupt: JARVIS falls silent when the user talks over it; off = only a stop word ends its talk. wake: when hands-free needs to hear "Jarvis" in
+# a sentence: never, talking = while JARVIS talks or works, always.
+# computer_scope: where the mouse and keyboard may be used: all apps, only the ones in computer_apps, all except those. computer_ask: before which steps
+# of it to ask: mode = as mode says, send = always before sending, paying and deleting, all = before each.
 settings = ({"voice": "male", "mode": "risky", "handsfree": False, "name": os.environ.get("USERNAME", ""),
              "memory": True, "search": True, "reminders": True, "youtube": True, "computer": False, "worker": False, "worker_effort": "low",
              "brain": "classic", "worker_backend": "auto", "echo": True,
@@ -73,7 +79,9 @@ settings = ({"voice": "male", "mode": "risky", "handsfree": False, "name": os.en
              "memory_review": "idle", "memory_model": "cloud", "memory_limit": "4", "browser": "", "browser_profile": "", "hotkey": "f9", "hotkey_on": True,
              "bar": True, "bar_top": True, "bar_at": None, "bar_call": "hide", "muted": False,
              "aware": False, "aware_pause": 0, "aware_from": "23:00", "aware_to": "07:00", "aware_skip": "", "aware_often": "60", "aware_limit": "4",
-             "aware_brief": False, "aware_window": False, "aware_apps": "", "aware_cloud": False, "aware_keep": False}
+             "aware_brief": False, "aware_window": False, "aware_apps": "", "aware_cloud": False, "aware_keep": False,
+             "history": True, "history_search": True, "history_recall": True, "history_keep": "0", "private": False,
+             "interrupt": True, "wake": "never", "computer_scope": "all", "computer_apps": "", "computer_ask": "mode"}
             | (json.loads(SETTINGS.read_text(encoding="utf-8")) if SETTINGS.exists() else {}))
 
 
@@ -116,8 +124,16 @@ SECRET_HEAD = "[SECRET] Sirf is PC par. JARVIS naam dekhta hai, value likhte waq
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 
 
+_told = {}  # passwords given in the box (password) that the user didn't want kept: known until JARVIS closes, and in no file
+
+
 def secrets():
-    """{what it is for: the value}, from the secret bracket. A line the user wrote without a colon counts too: its last word is the value."""
+    """{what it is for: the value}: those of the secret bracket, and those told for now."""
+    return _kept() | _told
+
+
+def _kept():
+    """The secret bracket. A line the user wrote without a colon counts too: its last word is the value."""
     box, found = SECRET_BOX.search(MEMORY.read_text(encoding="utf-8")) if MEMORY.exists() else None, {}
     for line in box[1].splitlines() if box else ():
         line = line.strip().removeprefix("- ")
@@ -130,7 +146,7 @@ def secrets():
 def save_secret(name, value):
     """Put one into the bracket, in place of an older one with the same name."""
     text = MEMORY.read_text(encoding="utf-8") if MEMORY.exists() else ""
-    kept = {n: v for n, v in secrets().items() if n.lower() != name.lower()} | {name: value}
+    kept = {n: v for n, v in _kept().items() if n.lower() != name.lower()} | {name: value}
     box = "\n".join([SECRET_HEAD, *(f"- {n}: {v}" for n, v in kept.items()), "[/SECRET]"]) + "\n"
     save(MEMORY, SECRET_BOX.sub(lambda m: box, text, count=1) if SECRET_BOX.search(text) else (text.rstrip("\n") + "\n\n" + box).lstrip("\n"))
 
@@ -138,6 +154,17 @@ def save_secret(name, value):
 def secrets_in(text):
     """The names of the saved secrets whose value stands in this text. An email address alone is none."""
     return [n for n, v in secrets().items() if len(v) > 3 and not EMAIL.fullmatch(v) and re.search(rf"(?<!\w){re.escape(v)}(?!\w)", text)]
+
+
+def hide(text):
+    """The text without the values of the saved secrets: for what the model reads, says and writes in the chat (the user's rule, 16 Dec: JARVIS uses
+    a password but never tells it). One of letters only, which may be any word, is only taken out of the bracket itself."""
+    if "[SECRET]" in text.upper():
+        text = SECRET_BOX.sub("[SECRET] (hidden) [/SECRET]\n", text)
+    for name in secrets_in(text):
+        if not (value := secrets()[name]).isalpha():
+            text = re.sub(rf"(?<!\w){re.escape(value)}(?!\w)", "•••", text)
+    return text
 
 
 # Passwords, keys and card numbers never reach another file: not the log, not the chats
@@ -171,6 +198,10 @@ def redact(text, said=False):
 def log(kind, msg):
     t, msg = time.strftime("%H:%M:%S"), redact(str(msg), said=kind in ("you", "mic", "jarvis") or str(msg).startswith("say("))
     emit("log", t=t, kind=kind, msg=msg)
+    if password_open() and kind in ("mic", "you"):  # what is said now may be the password
+        msg = "(password ka waqt: yahan nahi likha jata)"
+    if settings["private"] and kind not in ("sys", "llm", "tts", "ctx"):  # the panel shows it, the file doesn't keep it
+        msg = "(private)"
     with LOG.open("a", encoding="utf-8") as f:
         f.write(f"{time.strftime('%Y-%m-%d')} {t} {kind:6} {msg}\n")
 
@@ -188,15 +219,29 @@ last_activity = _newest.stat().st_mtime if _newest else 0.0  # when the last mes
 away = 0.0  # seconds between the user's latest message and the message before it
 
 
+GAP = 3 * 3600  # seconds of silence after which the next word begins a new conversation
+# the transcript of the conversation that goes on: after a restart the last one, if it isn't over yet. None: the next word begins a new one
+conversation = _newest if _newest and len(_newest.stem) > 10 and time.time() - last_activity < GAP and settings["history_recall"] else None
+
+
 def transcript(who, text):
-    """Every message goes into Chats/<date>.md: the record the user (and JARVIS, with read_file) can look back at."""
-    global last_activity, away
+    """Every word said and every step taken goes into the transcript of its conversation, Chats/<date>-<time>.md: the record that the user and
+    JARVIS itself look back at (history.py). who: you, jarvis, event (the application), source (a page that was read), step (a tool and its result)."""
+    global last_activity, away, conversation
     now = time.time()
+    quiet = now - last_activity
     if who == "you":
-        away = now - last_activity if last_activity else 0.0
+        away = quiet if last_activity else 0.0
     last_activity = now
-    with (CHATS / f"{time.strftime('%Y-%m-%d')}.md").open("a", encoding="utf-8") as f:
-        f.write(f"**{time.strftime('%H:%M')} {who}:** {redact(text, said=True)}\n\n")
+    if not settings["history"] or settings["private"]:
+        return
+    if not conversation or not conversation.exists() or quiet >= GAP:
+        name, n = time.strftime("%Y-%m-%d-%H%M"), 2
+        conversation = CHATS / f"{name}.md"
+        while conversation.exists():
+            conversation, n = CHATS / f"{name}-{n}.md", n + 1
+    with conversation.open("a", encoding="utf-8") as f:
+        f.write(f"**{time.strftime('%Y-%m-%d %H:%M')} {who}:** {redact(text, said=True)}\n\n")
 
 
 def confirm(command, voice=False):
@@ -217,6 +262,42 @@ NAY = frozenset("nahi nahin nai no mat cancel rehne نہیں نہ مت رہنے 
 WITH = frozenset("jarvis hai he kar karo do dein de den please plz bhai yaar ہے کر کرو دو دیں है कर करो दो दें".split())  # may stand beside them
 
 
+def password(name, place, again=False):
+    """Ask the user for a password in a box of its own: typed there, or said out loud. It goes to the application alone, never to the model, the
+    log or the chat. place: where it will be put; again: the one before was refused. Returns (value, keep it?); '' when the user gives none in 3 minutes."""
+    key, done = next(_ids), threading.Event()
+    _waiting[key] = [done, ("", False), True, "password"]
+    emit("password", id=key, name=name, place=place, again=again, keep=not re.search(r"\b(code|otp)\b", name, re.I))  # a code works only once
+    speak(f"{name} sahi nahi nikla. Sahi wala box mein type kar dein, ya bol dein." if again else f"{name} chahiye. Box mein type kar dein, ya bol dein.")
+    done.wait(180)
+    emit("passworded")
+    return _waiting.pop(key)[1] or ("", False)
+
+
+def password_open():
+    """The key of the password box that is open, or None."""
+    return next((k for k, w in list(_waiting.items()) if len(w) > 3 and not w[0].is_set()), None)
+
+
+def give(key, value, keep=False):
+    """The user's answer in that box."""
+    if key in _waiting:
+        _waiting[key][1] = (value, keep)
+        _waiting[key][0].set()
+
+
+def _spoken(text):
+    """The password in a spoken sentence: its digits, or the one word of it that has digits; '' when there is none to be sure of. Words of letters
+    only are left to the keyboard: the ears spell them in their own way."""
+    words = [w for w in re.split(r"[\s,،]+", text.strip(" .!?؟۔।")) if re.search(r"\d", w) or w.lower() not in SAID_WITH and not re.fullmatch(PASSWORD_WORD, w, re.I)]
+    value = "".join(words) if len(words) == 1 or all(w.isdigit() for w in words) else ""
+    return value if len(value) > 2 and re.search(r"\d", value) else ""
+
+
+SAID_WITH = WITH | frozenset("mera meri mere yeh ye woh wo is it its it's my the ka ki ke pass password passcode pin code otp number likho likh lagao laga daalo daal type enter "
+                             "میرا میری یہ وہ کا کی کوڈ نمبر لکھو لکھ لگاؤ لگا ڈالو मेरा मेरी यह ये वो का की कोड नंबर लिखो लिख लगाओ लगा डालो".split())
+
+
 def asking():
     """Whether a question that can be answered by voice is open."""
     return any(w[2] and not w[0].is_set() for w in list(_waiting.values()))
@@ -225,6 +306,12 @@ def asking():
 def reply(text):
     """Take a spoken or typed yes or no, and nothing but that, as the answer to the open question. False when it is something else."""
     words = set(re.split(r"[\s.,!?؟۔،।…-]+", text.lower())) - {""}
+    if key := password_open():
+        no = bool(words & NAY) and not words - NAY - WITH
+        if no or _spoken(text):
+            give(key, "" if no else _spoken(text))
+            return True
+        return False
     if not asking() or not words & (YES | NAY) or words - YES - NAY - WITH:
         return False
     settle(not words & NAY)
@@ -244,6 +331,8 @@ def allowed(action, risky=True):
 
 
 def answer(key, ok):
+    if key in _waiting and len(_waiting[key]) > 3:  # a yes is no password; anything else closes the box
+        return None if ok else give(key, "")
     if key in _waiting:
         _waiting[key][1] = bool(ok)
         _waiting[key][0].set()

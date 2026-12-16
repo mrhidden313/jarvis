@@ -35,7 +35,18 @@ class _Input(ctypes.Structure):
     _fields_ = [("type", wintypes.DWORD), ("u", _U)]
 
 
-def _send(*inputs):
+halt = lambda: ""  # why nothing may be pressed any more: the user stopped the work (tools.py says)
+own_esc = 0.0  # when JARVIS itself last pressed Esc, so that it isn't taken for the user's emergency stop
+
+
+class Halted(OSError):
+    """The user stopped the work: whatever was still to be pressed, typed or dragged isn't."""
+
+
+def _send(*inputs, release=False):
+    """release: letting go of what is held down, which is never held back."""
+    if not release and (why := halt()):
+        raise Halted(why)
     array = (_Input * len(inputs))(*inputs)
     if user32.SendInput(len(inputs), array, ctypes.sizeof(_Input)) != len(inputs):
         raise OSError(f"Windows blocked the input (error {ctypes.get_last_error()}): an admin window may be in front")
@@ -73,10 +84,14 @@ def click(x, y, button="left", times=1):
 def drag(x1, y1, x2, y2):
     move(x1, y1)
     _send(_mouse(LEFT_DOWN | MOVE, x1, y1))
-    for i in range(1, 11):  # a few steps between, so apps that track the drag follow it
-        time.sleep(0.02)
-        _send(_mouse(MOVE, x1 + (x2 - x1) * i / 10, y1 + (y2 - y1) * i / 10))
-    _send(_mouse(LEFT_UP | MOVE, x2, y2))
+    x, y = x1, y1
+    try:
+        for i in range(1, 11):  # a few steps between, so apps that track the drag follow it
+            time.sleep(0.02)
+            x, y = x1 + (x2 - x1) * i / 10, y1 + (y2 - y1) * i / 10
+            _send(_mouse(MOVE, x, y))
+    finally:
+        _send(_mouse(LEFT_UP | MOVE, x, y), release=True)
 
 
 def scroll(notches):
@@ -116,13 +131,24 @@ def parse_keys(combo):
 
 
 def press(combo):
+    global own_esc
     codes = parse_keys(combo)
+    if KEYS["esc"] in codes:
+        own_esc = time.time()
     _send(*[_key(c) for c in codes], *[_key(c, up=True) for c in reversed(codes)])
 
 
-def grab():
-    """A JPEG of every monitor together (the overlay hides itself from captures), at most 1600 px wide."""
-    image = ImageGrab.grab(all_screens=True)
+def grab(area=None, windows=()):
+    """A JPEG of every monitor together, or of one area of the desktop (the overlay hides itself from captures), at most 1600 px wide.
+    windows: ((left, top, right, bottom), hidden) of the open windows from front to back: what shows of the hidden ones is painted black."""
+    image = ImageGrab.grab(area, all_screens=True)
+    if windows:
+        left, top = area[:2] if area else (user32.GetSystemMetrics(76), user32.GetSystemMetrics(77))
+        whole = image.copy()
+        for place, hidden in reversed(windows):  # the back one first, so that what lies over a hidden window shows again
+            x1, y1, x2, y2 = (max(0, place[0] - left), max(0, place[1] - top), min(image.width, place[2] - left), min(image.height, place[3] - top))
+            if x1 < x2 and y1 < y2:
+                image.paste((0, 0, 0) if hidden else whole.crop((x1, y1, x2, y2)), (x1, y1, x2, y2))
     image.thumbnail((1600, 1600))
     out = io.BytesIO()
     image.convert("RGB").save(out, "JPEG", quality=85)

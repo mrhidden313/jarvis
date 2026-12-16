@@ -5,7 +5,7 @@ from ctypes import wintypes
 from . import screen
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
-DEFAULT = "f9"
+DEFAULT, ESC = "f9", 0x1B
 MODIFIERS = {0x11: 2, 0x12: 1, 0x10: 4, 0x5B: 8}  # ctrl, alt, shift, win: key code -> what RegisterHotKey calls it
 NO_REPEAT, WM_HOTKEY, WM_QUIT, TAKEN = 0x4000, 0x312, 0x12, 1409
 SPACE, F1, F4, F12, F24 = 0x20, 0x70, 0x73, 0x7B, 0x87
@@ -79,3 +79,25 @@ class Hotkey:
                     time.sleep(0.02)
                 self._up()
         user32.UnregisterHotKey(None, 1)
+
+
+class Escape:
+    """The emergency stop: Esc pressed in any app while JARVIS has the mouse and keyboard calls stop(), on its own thread. Only that one key is
+    looked up, and only during that time; the app in front gets it too. JARVIS's own press of Esc doesn't count."""
+
+    def __init__(self, stop):
+        self._stop, self._on = stop, threading.Event()
+        threading.Thread(target=self._watch, daemon=True).start()
+
+    def watch(self, on):
+        if on and not self._on.is_set():
+            user32.GetAsyncKeyState(ESC)  # forget a press from before
+        (self._on.set if on else self._on.clear)()
+
+    def _watch(self):
+        while True:
+            self._on.wait()
+            if user32.GetAsyncKeyState(ESC) & 0x8001 and time.time() - screen.own_esc > 0.4:  # down now, or pressed since the last look
+                self._on.clear()
+                self._stop()
+            time.sleep(0.03)

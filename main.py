@@ -3,7 +3,7 @@ import base64, json, os, queue, re, statistics, threading, time
 from collections import deque
 from pathlib import Path
 import webview
-from jarvis import aware, bar, core, echo, hotkey, notes, presence, reminders, tools, turn, uia, vad, voice, worker
+from jarvis import aware, bar, core, echo, history, hotkey, notes, presence, reminders, tools, turn, uia, vad, voice, worker
 from jarvis.agent import Agent
 
 HEARD = core.ROOT / "heard"
@@ -20,6 +20,7 @@ LEARN = 3  # the first utterances on a mic are always taken: they set what "usua
 # lost words (15 Dec) held 0.48 and 1.1 s of speech, the noise clips under 0.4 s (a far voice is skipped by FAR_DB); without Silero
 # nothing is retried, since Gemini writes out words for noise
 SPOKEN = 0.4
+FOLLOW_UP = 15  # seconds after JARVIS's words in which an answer needs no "Jarvis", when the user has set that it is always needed
 
 
 class Api:
@@ -44,11 +45,17 @@ class Api:
         # and a newer turn (a new message, or Space pressed) silences every older line at once.
         self._lines, self._turn, self._working = queue.Queue(), 0, 0
         core.speak, core.event = self._update, self._event
+        # the words of the task at hand; the turn whose lines aren't spoken ("chup"); when JARVIS last finished talking; a private talk ends with this reply
+        self._task, self._hushed, self._spoke, self._unprivate = "", -1, 0.0, False
+        self._length = 0.0  # seconds of the latest recording
         self._window = None  # JARVIS's own window, once it is made
         self._bar = bar.Bar(core.settings, {"mute": self._bar_mute, "stop": self._bar_stop, "open": self._open, "mic": self._bar_mic,
                                             "answer": self._bar_answer, "moved": self._bar_moved})
         core.watchers.append(self._bar.heard)
-        tools.overlay.aside = self._bar.step_aside
+        core.watchers.append(self._password_asked)
+        self._escape = hotkey.Escape(self._emergency)
+        tools.overlay.aside = self._hands
+        tools.listening, tools.private = self._held.is_set, self.private
         self._aware = aware.Aware(self._remark, lambda prompt, schema: self._agent.review(prompt, schema, "aware"))
         threading.Thread(target=self._watch, daemon=True).start()
         threading.Thread(target=self._worker, daemon=True).start()
@@ -58,6 +65,9 @@ class Api:
         threading.Thread(target=lambda: (vad.load(), turn.load()), daemon=True).start()  # Silero and Smart Turn, before the first word
         if self._agent.on_engine():
             self._agent.engine.warm()  # the Antigravity engine takes ~2.5 s to start: not on the first question
+        if self._agent.recall():  # the last conversation isn't over: JARVIS goes on where it was
+            core.log("ctx", f"Pichhli baat-cheet jaari hai: {core.conversation.stem}")
+            self._replay()
         if core.settings["handsfree"]:
             self._listen()
             if self._muted:
@@ -69,23 +79,81 @@ class Api:
         """A message from the user."""
         if self._replied(text):
             return
-        if voice.is_stop(text):  # "ruko", "bas karo", "stop": nothing new to do
+        if voice.stops_all(text):
+            self._note(text)
+            self.stop_all()
+            return
+        if voice.hushes(text) and self._agent.busy() and (self._line or voice.is_stop(text)):  # "chup": only the voice; the task goes on in silence
+            self._note(text, "sirf awaaz band, kaam jaari")
+            self._hushed = self._turn
+            self._skip()
+            return
+        if voice.is_stop(text) or voice.hushes(text) and self._line:  # "ruko", "bas karo", "stop": nothing new to do
             self._stop()
-            core.log("you", text)
-            core.transcript("you", text)
-            core.emit("message", role="user", text=text)
+            self._note(text)
+            if left := [job for job in self.running() if job["id"] != "now"]:
+                core.emit("message", role="note", text="⏳ Peeche abhi chal raha hai: " + "; ".join(f"{j['id']} {j['what'][:60]}" for j in left)
+                          + '. Rokna ho to "sab kaam rok do" kahein, ya Settings > Rokna.')
+            return
+        if core.password_open() and len(text.split()) <= 3:  # the password, perhaps, but not heard clearly enough to be sure of it
+            core.emit("message", role="note", text="🔒 Password saaf samajh nahi aaya: box mein type kar dein.")
             return
         core.settle(False)  # something else was said: that ends the task, and with it the question it asked
         self._turn += 1  # a new message silences what JARVIS was saying and ends its task at the next step
         self._quiet.clear()
         if self._unheard and voice.is_go_on(text):  # "haan, aage bolo" after "ruko": the rest of it, word for word and at once
-            core.log("you", f"{text}  (jahan ruka tha wahin se)")
-            core.transcript("you", text)
-            core.emit("message", role="user", text=text)
+            self._note(text, "jahan ruka tha wahin se")
             self._working = self._turn
             self._lines.put((self._turn, self._unheard, True))
             return
         self._inbox.put((self._turn, text, kind))
+
+    def _note(self, text, how=""):
+        """The user's words are shown and kept, without going to the brain as a message."""
+        core.log("you", f"{text}  ({how})" if how else text)
+        core.transcript("you", text)
+        core.emit("message", role="user", text=core.hide(text))
+
+    # What runs, and ending one thing or all of it (Settings > Rokna, "sab kaam rok do", Esc)
+    def running(self):
+        """[{id, what}]: the task at hand, the background jobs, the downloads."""
+        now = [{"id": "now", "what": self._task}] if self._task and self._working == self._turn and not self._quiet.is_set() else []
+        return (now + [{"id": j["id"], "what": j["goal"]} for j in worker.recent() if j["status"] in worker.LIVE]
+                + [{"id": f"#{n}", "what": f"Download: {j['title']}"} for n, j in list(tools._jobs.items()) if j["state"] == "downloading"])
+
+    def stop_one(self, key):
+        core.log("mic", f"Settings: {key} roka")
+        if key == "now":
+            self._stop()
+        elif key.startswith("#"):
+            tools._jobs[int(key[1:])]["stop"].set()
+        else:
+            worker.cancel(key)
+
+    def stop_all(self):
+        """The voice, the task, every background job and download. What they have done by then stays done."""
+        ended = self.running()
+        self._stop()
+        for job in ended:
+            if job["id"] != "now":
+                self.stop_one(job["id"])
+        core.log("mic", f"Sab roka: {', '.join(j['id'] for j in ended) or 'kuch nahi chal raha tha'}")
+        self._quiet.clear()
+        self._working = self._turn
+        self._lines.put((self._turn, "Sab rok diya." if ended else "Kuch chal hi nahi raha tha.", True))  # what ran in the background can't be seen to stop
+        core.emit("message", role="note", text="🛑 Sab rok diya" + (": " + "; ".join(j["what"][:60] for j in ended) if ended else "")
+                  + ". Jo ho chuka tha woh wapas nahi hota.")
+
+    def _hands(self, on):
+        """JARVIS starts or ends using the mouse and keyboard: the mini bar makes way, and Esc is the emergency stop for as long as the glow shows."""
+        self._escape.watch(on)
+        self._bar.step_aside(on)
+
+    def _emergency(self):
+        core.log("mic", "Esc: emergency stop, mouse aur keyboard chhor diye")
+        self._stop()
+        tools.overlay.hide()
+        core.emit("message", role="note", text="🛑 Esc: JARVIS ne mouse aur keyboard foran chhor diye. Jo ho chuka tha woh wapas nahi hota.")
 
     def _stop(self):
         """The talk and the task end, and nothing new starts."""
@@ -95,11 +163,13 @@ class Api:
 
     def _replied(self, text):
         """Whether this was the "haan" or "nahi" to an open question: the task that asked then goes on."""
+        secretly = core.password_open()
         if not core.reply(text):
             return False
-        core.log("you", f"{text}  (ijazat ka jawab)")
-        core.transcript("you", text)
-        core.emit("message", role="user", text=text)
+        if secretly:
+            self._note("(password ka jawab)")
+        else:
+            self._note(text, "ijazat ka jawab")
         return True
 
     def ptt(self, down, t, by="Space"):
@@ -208,6 +278,15 @@ class Api:
         """Back to the window, as large as it was."""
         uia.activate(self._window.native.Handle.ToInt64())
 
+    def _password_asked(self, event, data):
+        """The box for a password has to be seen: JARVIS's window comes to the front with it."""
+        if event == "password" and self._window:
+            self._open()
+
+    def password(self, key, value, keep=False):
+        """What was typed into that box ('' = Cancel). It is written nowhere."""
+        core.give(key, value, keep)
+
     def _tell_bar(self):
         job = next((f"Kaam{f' {j['done']}/{j['total']}' if j['total'] else ''}: {j['step'] or j['goal']}"
                     for j in worker.recent() if j["status"] in worker.LIVE), "") or tools.downloading()
@@ -266,12 +345,78 @@ class Api:
         """The programs with an open window, to choose from."""
         return sorted({name.removesuffix(".exe") for w in uia.windows() if (name := presence.front(w.hwnd))})
 
+    def computer_open(self):
+        """The programs with an open window, by the names that Settings > Rokna knows them by."""
+        return sorted({w.app for w in uia.windows() if w.app})
+
+    # Settings > Baat-cheet: the transcripts
+    def history_list(self, words=""):
+        """The conversations, or with words the places where they were said."""
+        if words.strip():
+            return [{"id": h["id"], "n": h["n"], "when": h["at"], "what": f"{h['who']}: {history.excerpt(h['text'], words)}"} for h in history.search(words, count=25)]
+        return [{"id": h["id"], "n": 0, "when": h["to"], "what": f"{h['title']}\n{h['count']} messages", "now": bool(core.conversation and h["id"] == core.conversation.stem)}
+                for h in history.listing()[:100]]  # older ones are found by searching
+
+    def history_show(self, key, n=0):
+        return history.show(key, str(n or ""), room=40_000)
+
+    def history_resume(self, key):
+        """Go on with an old conversation: its end is what the brain starts from, and the chat shows its last words."""
+        self._stop()
+        history.resume(key)
+        if core.conversation:
+            self._agent.recall()
+        else:  # a day file from before the transcripts
+            self._agent.reset()
+            self._agent.summary = "The user goes on with this earlier conversation, a record of what is done already:\n" + history.show(key, room=3000)
+        core.log("ctx", f"Purani baat-cheet jaari: {key}")
+        self._replay(key)
+
+    def history_linked(self, key):
+        """How many lines of the memory rest on this conversation alone."""
+        return len(notes.linked({at for at, _, _ in history.read(history._path(key))}))
+
+    def history_delete(self, key, lines=False):
+        now = core.conversation and core.conversation.stem == key
+        notes.forget_chat(f"{key}.md", history.delete(key), lines)
+        if now:
+            self._agent.reset()
+        core.log("sys", "Ek baat-cheet mitayi gayi" + (", us se bani memory ki lines bhi" if lines else ""))
+
+    def history_old(self, months):
+        return len(history.older(months))
+
+    def _prune(self):
+        for key in history.older(core.settings["history_keep"]):
+            notes.forget_chat(f"{key}.md", history.delete(key), False)
+            core.log("sys", f"Purani baat-cheet mitayi (Settings ki muddat): {key}")
+
+    def _replay(self, key=""):
+        rows = history.tail(core.CHATS / f"{key or core.conversation.stem}.md", 20)
+        core.emit("replay", rows=[["user" if who == "you" else "jarvis", text] for who, text, _ in rows])
+
+    def private(self, on):
+        """A private talk: from now on nothing that is said is kept. When it ends, it is gone from the brain too; asked for by voice, after the reply."""
+        if on == core.settings["private"]:
+            return
+        if not on and self._agent.busy():
+            self._unprivate = True
+            return
+        self._unprivate = False
+        core.settings["private"] = on
+        core.save_settings()
+        if not on:
+            self._unheard = ""
+            self._agent.recall()  # back to what was before it
+        core.log("sys", "Private baat-cheet: shuru, kuch save nahi hoga" if on else "Private baat-cheet khatam: JARVIS use bhool gaya, ab phir save hota hai")
+        core.emit("private", on=on)
+
     def bar_status(self):
         return {"on": core.settings["bar"], "call": self._bar.call, "moved": bool(core.settings["bar_at"])}
 
     def played(self):
         """The page finished playing a reply."""
-        self._edge = False
+        self._edge, self._spoke = False, time.time()
         self._quiet.set()
 
     def answer(self, key, ok):
@@ -308,6 +453,10 @@ class Api:
             core.log("sys", f"Awareness: {'on' if value else 'off'}")
             if not value:
                 self._aware.off()
+        if key == "history_keep":
+            self._prune()
+        if key.startswith("history") or key in ("interrupt", "wake", "computer_scope", "computer_ask"):
+            core.log("sys", f"{key}: {value}")
         if key.startswith("bar"):  # bar_at: None puts it back where it started
             self._bar.refresh()
             core.log("sys", f"Mini bar: {'on' if core.settings['bar'] else 'off'}, call mein: {core.settings['bar_call']}")
@@ -406,6 +555,7 @@ class Api:
 
     def reset(self):
         self._agent.reset()
+        core.conversation = None  # the next word begins a new transcript
         core.log("ctx", "Nayi baat-cheet shuru")
 
     def _listen(self):
@@ -466,7 +616,7 @@ class Api:
     def _heard(self, text, level):
         """Hands-free: what becomes of the words just heard. If JARVIS was talking, its voice waits for this: a nod ("hmm, theek hai"), a
         far voice or noise leave its talk as it was; anything else ends it, and the brain is told what the user didn't hear of it."""
-        stop = voice.is_stop(text)
+        stop = voice.is_stop(text) or voice.stops_all(text) or bool(self._line) and voice.hushes(text)
         if self._edge and echo.on() and not stop:  # the mic may be hearing JARVIS itself
             core.log("mic", f"(Edge awaaz ke dauran sirf 'ruko' maana jata hai) {text}")
             return
@@ -484,17 +634,31 @@ class Api:
         if not stop and self._replied(text):
             self._skip()
             return
+        if not stop and not self._for_me(text):
+            core.log("mic", f"('Jarvis' nahi kaha, Settings ke mutabiq chhod di) {text}")
+            core.emit("hearing", text="(\"Jarvis\" keh kar bolein)")
+            if self._quiet.is_set():
+                core.emit("state", value="idle")
+            return
         nod = voice.is_nod(text) and self._line and "?" not in self._line  # after a question "haan" is the answer
         # a task is running: the words join it, without stopping it; unless they begin with "stop karo", "ruko": then they are a new message,
         # which ends the task (16 Dec: "stop karo yaar stop karo tum kya kar rahe ho" joined it, and it opened one more tab)
         if nod or not stop and not voice.stops_first(text) and self._agent.note(text):
-            core.log("you", f"{text}  ({'sirf haami: JARVIS apni baat jaari rakhta hai' if nod else 'kaam ke dauran: chalte kaam mein shamil'})")
-            core.transcript("you", text)
-            core.emit("message", role="user", text=text)
-            if not nod:
+            self._note(text, "sirf haami: JARVIS apni baat jaari rakhta hai" if nod else "kaam ke dauran: chalte kaam mein shamil")
+            if not nod and core.settings["interrupt"]:
                 self._skip()
             return
+        if self._line and not stop and not core.settings["interrupt"] and not voice.stops_first(text):  # its talk isn't broken off: this comes after it
+            self._quiet.clear()
+            self._inbox.put((self._turn, text, "user"))
+            return
         self.send(text)
+
+    def _for_me(self, text):
+        """Whether hands-free takes these words as meant for JARVIS (Settings > Rokna > wake). A stop word and the answer to its question always are."""
+        free = self._quiet.is_set()
+        return (core.settings["wake"] == "never" or voice.named(text) or core.settings["wake"] == "talking" and free
+                or free and time.time() - self._length - self._spoke < FOLLOW_UP)  # counted to the moment they began to speak
 
     def _skip(self):
         """The line being spoken isn't wanted any more; the task, if one runs, goes on."""
@@ -536,13 +700,13 @@ class Api:
 
         def show(text):
             words[0] = text
-            core.emit("hearing", text=text)
+            core.emit("hearing", text="🔒 •••" if core.password_open() else text)  # it may be the password
 
         def speech(pcm):  # from the first word on: the live line opens then, not for silence
             if not ears:
                 ears.append(voice.Ears(show))
             ears[0].feed(pcm)
-            if usual is None or self._holder == wait:
+            if usual is None or self._holder == wait or not core.settings["interrupt"]:
                 return
             loud.extend(voice.level(pcm[i:i + 3200]) >= usual - NEAR_DB for i in range(0, len(pcm), 3200))  # each 0.1 s of it
             if sum(loud) >= 2:  # the user is speaking, near the mic: JARVIS is silent, and listens
@@ -571,12 +735,13 @@ class Api:
         """What was said in a recording: (text, loudness in dB); the text is '' for noise."""
         if hold or self._quiet.is_set():  # while JARVIS talks or works its state stays on the robot
             core.emit("state", value="thinking")
-        start, audio = time.time(), voice.wav(pcm)
+        start, audio, self._length = time.time(), voice.wav(pcm), len(pcm) / 32000
         # the last 20 recordings, to hear what Gemini got when a transcript comes out wrong
-        HEARD.mkdir(exist_ok=True)
-        for old in sorted(HEARD.glob("*.wav"))[:-19]:
-            old.unlink(missing_ok=True)
-        (HEARD / f"{time.strftime('%Y%m%d-%H%M%S')}.wav").write_bytes(audio)
+        if not core.settings["private"] and not core.password_open():
+            HEARD.mkdir(exist_ok=True)
+            for old in sorted(HEARD.glob("*.wav"))[:-19]:
+                old.unlink(missing_ok=True)
+            (HEARD / f"{time.strftime('%Y%m%d-%H%M%S')}.wav").write_bytes(audio)
         try:
             text, how = ears.finish(), "live"
         except Exception as e:  # every key out of live listening: the whole recording goes the batch way
@@ -598,7 +763,12 @@ class Api:
         self._inbox.put((None, text, "event"))
 
     def _clock(self):
-        """Every 15 s, reminders whose time has come go to the brain as events; at start, also the ones missed while JARVIS was closed."""
+        """Once at the start: conversations past the time the user keeps them go. Every 15 s, reminders whose time has come go to the brain as
+        events; at start, also the ones missed while JARVIS was closed."""
+        try:
+            self._prune()
+        except Exception as e:
+            core.log("err", f"Purani baat-cheet: {e}")
         while True:
             if core.settings["reminders"]:
                 try:
@@ -623,7 +793,7 @@ class Api:
             elif turn != self._turn:
                 if self._inbox.empty():  # nothing newer is waiting, so a stop word overtook it: the user called it off
                     core.log("you", f"{text}  (ruko kaha gaya, is liye nahi kiya)")
-                    core.emit("message", role="user", text=text)
+                    core.emit("message", role="user", text=core.hide(text))
                     carry.clear()
                     self._quiet.set()
                 else:
@@ -638,9 +808,12 @@ class Api:
                 core.emit("message", role="jarvis", text=str(e)[:300])  # failures show in the chat too, not only in the logs
                 core.emit("state", value="idle")
                 self._quiet.set()
+                self._hushed = -1
+            if self._unprivate:
+                self.private(False)
 
     def _reply(self, turn, text, kind="user"):
-        self._working = turn
+        self._working, self._task = turn, text
         event, unheard = kind == "event", ""
         if not event:
             until = time.time() + 0.5  # a line these words cut off ends within ~0.1 s, and tells then how far it got
@@ -650,11 +823,12 @@ class Api:
         if kind != "late":  # words said during the last task were shown when they were heard
             core.log("event" if event else "you", text)
             core.transcript("event" if event else "you", text)
-            core.emit("message", role="note" if event else "user", text=f"🔔 {text}" if event else text)
+            core.emit("message", role="note" if event else "user", text=f"🔔 {text}" if event else core.hide(text))
         core.emit("state", value="thinking")
         try:
             shown, spoken, lang = self._agent.ask(text, lambda: self._turn != turn, kind, unheard)  # lines from the say tool are spoken meanwhile
         finally:
+            self._task = ""
             tools.overlay.hide()  # the screen glow ends with the turn
         if event and core.settings["aware"] and presence.idle() > 300:  # nobody was there to hear it: told again when they are back
             self._aware.missed.append(shown)
@@ -688,7 +862,7 @@ class Api:
                 if not current():  # ended by a new message, not by words that joined the task
                     self._unheard = rest
 
-            if current():
+            if current() and turn != self._hushed:
                 start = time.time()
                 self._drop.clear()
                 try:
@@ -705,6 +879,8 @@ class Api:
                         continue
                 finally:
                     self._line = None
+            if final and turn == self._hushed:
+                self._hushed = -1  # a reminder that comes later in this turn is spoken again
             if final and self._inbox.empty() and self._working == turn:  # nothing newer to work on: hands-free may listen again
                 if current():
                     core.emit("state", value="idle")

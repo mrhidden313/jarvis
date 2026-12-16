@@ -2,12 +2,12 @@ const $ = (s) => document.querySelector(s);
 const api = () => window.pywebview.api;
 const form = () => $("#settings-form").elements;
 const player = new Audio(), sounds = new AudioContext();
-let confirmId = null, handsfree = false, muted = false, held = false;
+let confirmId = null, passwordId = null, handsfree = false, muted = false, held = false, secretly = false;
 
 function status(value) {  // "raha" or "rahi" as the chosen voice is a man's or a woman's
   const r = form().voice.value === "female" ? "rahi" : "raha";
   return { listening: `Sun ${r} hoon…`, thinking: `Kaam kar ${r} hoon…`, speaking: `Bol ${r} hoon…` }[value]
-    || (!handsfree ? "Ready · Space daba kar bolein" : muted ? `Mute · sun nahi ${r} hoon` : "Hands-free · seedha bolein");
+    || (secretly ? "🔒 Private · " : "") + (!handsfree ? "Ready · Space daba kar bolein" : muted ? `Mute · sun nahi ${r} hoon` : "Hands-free · seedha bolein");
 }
 
 function chirp(from, to) {  // a short sci-fi blip, made on the spot: no sound files
@@ -62,7 +62,20 @@ window.onJarvis = (e) => ({
     player.play().then(() => setState("speaking"), done);
   },
   confirm: () => { confirmId = e.id; $("#cmd").textContent = e.command; $("#confirm").showModal(); },
+  password: () => {  // JARVIS needs one that isn't saved, or the one it had was refused
+    passwordId = e.id;
+    $("#password-name").textContent = e.name;
+    $("#password-why").textContent = `${e.again ? "Pehle wala sahi nahi nikla. Sahi wala yahan lagega" : "Yahan lagega"}: ${e.place}`;
+    $("#password-value").type = "password";
+    $("#password-value").value = "";
+    $("#password-keep").checked = e.keep;
+    $("#password").showModal();
+    $("#password-value").focus();
+  },
+  passworded: () => { $("#password-value").value = ""; $("#password").close(); },
   confirmed: () => $("#confirm").close(),  // answered by voice, or too late
+  replay: () => { $("#chat").replaceChildren(); e.rows.forEach(([role, text]) => add($("#chat"), `msg ${role}`, text)); subtitle("", ""); },  // a conversation that goes on
+  private: () => { secretly = e.on; showPrivate(); },
   mute: () => { muted = e.on; showMute(); },  // pressed on the mini bar
 })[e.event]();
 
@@ -71,6 +84,11 @@ function done() {
   api().played();
 }
 player.onended = done;
+
+$("#password form").onsubmit = (ev) => { ev.preventDefault(); if ($("#password-value").value) api().password(passwordId, $("#password-value").value, $("#password-keep").checked); };
+$("#password-no").onclick = () => api().password(passwordId, "");
+$("#password").oncancel = () => api().password(passwordId, "");
+$("#password-eye").onclick = () => { $("#password-value").type = $("#password-value").type === "password" ? "text" : "password"; $("#password-value").focus(); };
 
 // answer on the click or the Esc key itself: the close event fires later, when another command may already be showing
 $("#confirm form").onsubmit = (ev) => api().answer(confirmId, ev.submitter.value === "yes");
@@ -127,6 +145,8 @@ function showTab(name) {
   if (name === "worker") loadWorker();
   if (name === "general") loadAudio();
   if (name === "aware") loadAware(true);
+  if (name === "history") loadHistory();
+  if (name === "stop") loadRunning(true);
 }
 document.querySelectorAll(".tabs button").forEach((b) => { b.onclick = () => showTab(b.dataset.tab); });
 $("#open-settings").onclick = () => {
@@ -142,7 +162,7 @@ $("#settings-form").onsubmit = (ev) => ev.preventDefault();
 $("#settings-form").onchange = async (ev) => {
   const el = ev.target;
   if (!el.name) return;  // the memory box saves with its own button
-  if (el.name === "computer" && el.checked && !confirm("Computer use on karein?\n\nJARVIS aap ka mouse aur keyboard chala sakega. Samne wali window par likha text (aur zaroorat par screen ki tasveer) samajhne ke liye Google Gemini ko jayega.\nAap mouse hilayein to JARVIS us ke rukne ka intezaar karta hai; rokne ke liye \"ruko\" bolein.")) {
+  if (el.name === "computer" && el.checked && !confirm("Computer use on karein?\n\nJARVIS aap ka mouse aur keyboard chala sakega. Samne wali window par likha text (aur zaroorat par screen ki tasveer) samajhne ke liye Google Gemini ko jayega.\nAap mouse hilayein to JARVIS us ke rukne ka intezaar karta hai; rokne ke liye Esc dabayein ya \"ruko\" bolein.")) {
     el.checked = false;
     return;
   }
@@ -154,6 +174,13 @@ $("#settings-form").onchange = async (ev) => {
     el.checked = false;
     alert("Worker ke liye Google se CLI connect karein ya SDK mein Gemini API key set karein.");
     return;
+  }
+  if (el.name === "history_keep") {
+    const old = el.value === "0" ? 0 : await api().history_old(el.value);
+    if (old && !confirm(`${old} baat-cheet is se purani hain. Abhi hamesha ke liye mit jayengi, aur aage bhi khud mitti rahengi. Theek hai?`)) {
+      el.value = (await api().setup()).history_keep;
+      return;
+    }
   }
   const value = el.type === "checkbox" ? el.checked : el.value;
   await api().set(el.name, value);
@@ -167,7 +194,8 @@ $("#settings-form").onchange = async (ev) => {
   if (el.name === "name") showName(value.trim());
   if (el.name === "handsfree") { handsfree = value; muted = false; }
   if (el.name === "handsfree" || el.name === "voice") showMute();  // status words follow the voice too
-  if (el.closest(".feature") || el.name === "worker") renderTools((await api().setup()).tools);  // a feature switched off takes its tool away
+  if (el.name === "history_keep") loadHistory();
+  if (el.closest(".feature") || el.name === "worker" || el.name === "history_search") renderTools((await api().setup()).tools);  // a feature switched off takes its tool away
 };
 
 // Settings > Aam > Browser: the browsers on this PC and the chosen one's profiles
@@ -271,6 +299,67 @@ for (const [id, name] of [["skip", "aware_skip"], ["look", "aware_apps"]]) $(`#a
   box.value = [...has, app].join(", ");
   await api().set(name, box.value);
   loadAware();
+};
+
+// Settings > Baat-cheet: the transcripts of the conversations
+async function loadHistory() {
+  const words = $("#history-words").value.trim(), hits = await api().history_list(words);
+  if (words !== $("#history-words").value.trim()) return;  // typed on meanwhile: the later search shows
+  $("#history-list").replaceChildren(...hits.map((h) => {
+    const li = row([["when", h.when], ["what", h.what]], []);
+    const button = (label, title, act) => {
+      const b = document.createElement("button");
+      b.type = "button"; b.className = "ghost"; b.textContent = label; b.title = b.ariaLabel = title; b.onclick = act;
+      li.append(b);
+    };
+    button("👁", "Yahin parhein", async () => {
+      if (li.querySelector("pre")) return li.querySelector("pre").remove();
+      const pre = document.createElement("pre");
+      pre.textContent = await api().history_show(h.id, h.n);
+      li.append(pre);
+    });
+    button("📂", "File kholein", () => api().open_folder(`Chats/${h.id}.md`));
+    if (h.now) button("● Jaari", "Yeh baat-cheet abhi chal rahi hai", () => {});
+    else button("▶ Jaari", "Yahin se aage baat karein", async () => { await api().history_resume(h.id); closeSettings(); });
+    button("✕", "Hamesha ke liye mitayein", async () => {
+      if (!confirm(`${h.when} wali poori baat-cheet hamesha ke liye mita dun?`)) return;
+      const lines = await api().history_linked(h.id);
+      await api().history_delete(h.id, !!lines && confirm(`JARVIS ki memory ki ${lines} line sirf isi baat-cheet se bani hain. Woh bhi mita dun?\n\nOK = woh bhi, Cancel = memory rehne dein`));
+      loadHistory();
+    });
+    return li;
+  }));
+  if (!hits.length) $("#history-list").innerHTML = `<li class="empty">${words ? "Yeh lafz kisi baat-cheet mein nahi mile." : "Abhi koi baat-cheet save nahi."}</li>`;
+}
+let typingWords;
+$("#history-words").oninput = () => { clearTimeout(typingWords); typingWords = setTimeout(loadHistory, 400); };
+function showPrivate() {
+  $("#private").textContent = secretly ? "🔓 Private khatam karein" : "🔒 Private shuru karein";
+  setState(document.body.dataset.state);
+}
+$("#private").onclick = () => api().private(!secretly);
+
+// Settings > Rokna aur ijazat: what runs now, and which apps JARVIS may work in
+async function loadRunning(opened) {
+  const jobs = await api().running();
+  $("#running-list").replaceChildren(...jobs.map((j) => {
+    const li = row([["when", j.id === "now" ? "abhi" : j.id], ["what", j.what]], []), b = document.createElement("button");
+    b.type = "button"; b.className = "icon"; b.textContent = "⏹"; b.title = b.ariaLabel = `Sirf yeh rokein: ${j.what}`;
+    b.onclick = async () => { await api().stop_one(j.id); setTimeout(loadRunning, 500); };
+    li.append(b);
+    return li;
+  }));
+  if (!jobs.length) $("#running-list").innerHTML = '<li class="empty">Abhi kuch nahi chal raha.</li>';
+  $("#stop-all").disabled = !jobs.length;
+  if (opened) $("#computer-open").replaceChildren(...(await api().computer_open()).map((n) => new Option(n, n)));
+}
+setInterval(() => { if (!$("#settings").hidden && !$("[data-pane=stop]").hidden) loadRunning(); }, 2000);
+$("#stop-all").onclick = async () => { await api().stop_all(); setTimeout(loadRunning, 500); };
+$("#computer-add").onclick = async () => {
+  const app = $("#computer-open").value, box = form().computer_apps, has = box.value.split(",").map((w) => w.trim()).filter(Boolean);
+  if (!app || has.includes(app)) return;
+  box.value = [...has, app].join(", ");
+  await api().set("computer_apps", box.value);
 };
 
 // Settings > Antigravity: the brain, and the background worker on its two backends
@@ -472,8 +561,11 @@ window.addEventListener("pywebviewready", async () => {
   f.vad_level.value = s.vad_level;
   f.turn.checked = s.turn;
   f.turn_wait.value = s.turn_wait;
-  for (const key of ["memory_review", "memory_model", "memory_limit", "bar_call", "aware_from", "aware_to", "aware_often", "aware_limit", "aware_skip", "aware_apps"]) f[key].value = s[key];
-  for (const key of ["bar", "bar_top", "aware", "aware_brief", "aware_window", "aware_cloud", "aware_keep"]) f[key].checked = s[key];
+  for (const key of ["memory_review", "memory_model", "memory_limit", "bar_call", "aware_from", "aware_to", "aware_often", "aware_limit", "aware_skip", "aware_apps",
+    "history_keep", "wake", "computer_scope", "computer_apps", "computer_ask"]) f[key].value = s[key];
+  for (const key of ["bar", "bar_top", "aware", "aware_brief", "aware_window", "aware_cloud", "aware_keep", "history", "history_search", "history_recall", "interrupt"]) f[key].checked = s[key];
+  secretly = s.private;
+  showPrivate();
   loadBrowsers();
   for (const key of ["memory", "search", "reminders", "youtube", "computer"]) f[key].checked = s[key];
   $("#folder").textContent = s.folder;

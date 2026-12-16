@@ -74,6 +74,12 @@ dialog p { margin: 0 0 10px; font-weight: 600; }
 .page input { accent-color: var(--accent); }
 .page input:is(:not([type]), [type=time]) { padding: 8px 12px; font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; }
 .page input[type=time] { color-scheme: dark; }  /* its clock icon */
+#password { width: 420px; }
+#password p { margin: 0 0 8px; overflow-wrap: anywhere; }
+#password label { display: flex; gap: 8px; align-items: center; margin: 12px 0 4px; }
+#password small { display: block; margin-bottom: 16px; color: var(--muted); }
+.secret-row { display: flex; gap: 8px; }
+#password-value { flex: 1; min-width: 0; padding: 10px 12px; font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; }
 dialog pre { margin: 0 0 16px; padding: 12px; background: #07090d; border-radius: 8px; white-space: pre-wrap; word-break: break-all; font: 13px Consolas, monospace; }
 .row { display: flex; justify-content: flex-end; gap: 8px; }
 
@@ -123,11 +129,16 @@ dialog pre { margin: 0 0 16px; padding: 12px; background: #07090d; border-radius
 #memory-status { margin-right: auto; color: var(--muted); font-size: 13px; }
 :is(#doubts, #note-list, #memory-text ~ fieldset):not([hidden]) { margin-top: 18px; }
 #memory-text ~ h3 { margin-top: 30px; }
-#reminder-list, #job-list, #note-list, #doubt-list, #aware-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
-:is(#reminder-list, #job-list, #note-list, #doubt-list, #aware-list) li { display: flex; align-items: center; gap: 14px; padding: 12px 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
-:is(#reminder-list, #job-list, #note-list, #doubt-list, #aware-list) .when { font: 600 13px Consolas, monospace; color: var(--accent); white-space: nowrap; }
-:is(#reminder-list, #job-list, #note-list, #doubt-list, #aware-list) .what { flex: 1; min-width: 0; white-space: pre-line; overflow-wrap: anywhere; }
-:is(#reminder-list, #job-list, #note-list, #doubt-list, #aware-list) .empty { color: var(--muted); justify-content: center; border-style: dashed; }
+#reminder-list, #job-list, #note-list, #doubt-list, #aware-list, #history-list, #running-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+:is(#reminder-list, #job-list, #note-list, #doubt-list, #aware-list, #history-list, #running-list) li { display: flex; align-items: center; gap: 14px; padding: 12px 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+:is(#reminder-list, #job-list, #note-list, #doubt-list, #aware-list, #history-list, #running-list) .when { font: 600 13px Consolas, monospace; color: var(--accent); white-space: nowrap; }
+:is(#reminder-list, #job-list, #note-list, #doubt-list, #aware-list, #history-list, #running-list) .what { flex: 1; min-width: 0; white-space: pre-line; overflow-wrap: anywhere; }
+:is(#reminder-list, #job-list, #note-list, #doubt-list, #aware-list, #history-list, #running-list) .empty { color: var(--muted); justify-content: center; border-style: dashed; }
+
+#history-list li { flex-wrap: wrap; }
+#history-list pre { flex-basis: 100%; max-height: 420px; margin: 0; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12.5px/1.6 Consolas, monospace; color: var(--muted); }
+#running-list ~ .row { margin-bottom: 18px; }
+#history-list + fieldset { margin-top: 18px; }
 
 /* Settings > Worker */
 .page select { padding: 8px 12px; font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; }

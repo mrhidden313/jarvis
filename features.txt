@@ -205,7 +205,21 @@ Commit nahi hua. Offline test pass. Asli awaaz aur asli PC par test baqi.
 [ ] C. Email aur password ek sath: pehle pooche. Haan ya nahi bol kar
     bhi jawab ho sake, button se bhi.
 [ ] D. Password kisi chat, search ya file mein jane lage to pooche.
-[ ] E. "Mera folaan password kya hai?": bata de.
+[ ] E. (Badla, user ka hukm 16 Dec) "Mera folaan password kya hai?":
+      na bole, na chat mein likhe; kahe Settings > Memory mein dekh lein.
+    • Mila (16 Dec 14:52, log): asli WhatsApp par lock khud khola, value
+      na boli, na log mein. (E se H abhi baqi.)
+[ ] F. Password save nahi: JARVIS kaam na chhore, apni window mein dabba
+      khole ("... chahiye"). Type karein ya bol dein, woh khud laga de.
+[ ] G. Ghalat password nikle to dabba dobara khule, aur naya yaad rakhe
+      agar "Yaad rakho" laga ho.
+[ ] H. Dabbe par "nahi" ya Esc: kuch na likhe, pooche ab kya karna hai.
+    • Wajah (16 Dec 13:58, log): hands-free ne sirf aik lafz "password"
+      suna aur JARVIS ne password bol kar bata diya. Ab model ko value
+      milti hi nahi: woh sirf naam likhta hai, program value lagata hai.
+    • Lab (asli Gemini, nakli window, banaye hue password): 5 mein se 5,
+      value na jawab mein, na log mein. Bola hua password samajhne ke liye
+      awaz Gemini tak jati hai; type kiya hua kahin nahi jata.
 
     NAUWAN ROUND (16 Dec, user ka hukm) — Beech mein bolna, aur naam le
     kar browser. Feature 04 ka pehla hissa. Bana; offline, aur asli Gemini
@@ -231,9 +245,9 @@ Commit nahi hua. Offline test pass. Asli awaaz aur asli PC par test baqi.
     browsers par) pass. User ka asli test baqi:
 [ ] A. "Google Chrome mein … kholo": normal Chrome. Sirf "Chrome": Settings
     wala (abhi Chrome Beta). Jawab mein wohi naam jo sach mein khula.
-[ ] B. "Google Chrome mein <naam> profile kholo": wohi profile. Naam na
+[x] (16 Dec, 03:59, log) B. "Google Chrome mein <naam> profile kholo": wohi profile. Naam na
     mile ya do hon to poochhe, khud se doosri na khole.
-[ ] C. Ek video chal rahi ho aur gaana maangein: gaana naye tab mein,
+[x] (16 Dec, 03:59, log) C. Ek video chal rahi ho aur gaana maangein: gaana naye tab mein,
     pehli video apni jagah.
 [ ] D. Kaam ke beech "stop karo yaar, kya kar rahe ho" ya "ruko, pehle
     yeh karo": chalta kaam khatam, phir nayi baat.
@@ -251,11 +265,16 @@ Commit nahi hua. Offline test pass. Asli awaaz aur asli PC par test baqi.
     Bana; offline test, asli Gemini (banawati khirki: 8 mein 8 sahi, koi
     ghalat click nahi), aur naam se pause apni asli test Chrome mein pass.
     User ka asli test baqi:
-[ ] A. Do gaane chal rahe hon: "ek band karo". Sirf ek ruke ya us ka tab
+[x] (16 Dec, 04:00, log) A. Do gaane chal rahe hon: "ek band karo". Sirf ek ruke ya us ka tab
     band ho, window aur baqi tabs rahein.
 [ ] B. "<naam> wala gaana pause karo": wohi ruke, doosra chalta rahe.
 [ ] C. "Chrome band karo": poora band ho (aap ke apne alfaz kaafi hain).
-[ ] D. Kaam se pehle "kar diya" na bole.
+[x] (16 Dec, 13:57–14:02, log) D. Kaam se pehle "kar diya" na bole.
+    • User ke test mein mila (04:00): usi gaane ka ek purana tab doosri
+      Chrome window mein khula tha, to "kai tabs milte hain" par JARVIS ko
+      21 s aur 8 qadam lage. Kaam sahi hua. Theek kar diya (16 Dec): ek hi
+      naam ke kai tabs hon to jo baj raha ho wohi liya jata hai. Offline
+      test pass, asli Chrome par user ka test baqi.
     • Soch: dimagh LOW par (pehle MINIMAL); sunna aur khulasa waise hi.
     • Kai tabs wali window ka X, Alt+F4 aur app-naam se close: user ne
       poora band karne ko na kaha ho to ek dafa wapas, phir sawal.
@@ -392,6 +411,23 @@ implementation se reproduce karna hai. Awaaz aur brain wahi rahenge.
 ----------------------------------------------------------------------
 Maqsad — Aapki nayi baat par JARVIS sune, magar sirf tasdeeq, shor ya
 kisi aur se ki gayi baat par zaroori kaam na chhore.
+
+    NATEEJA (16 Dec 2026) — Baqi hissa bana (user ka hukm). Offline test
+    pass. Asli awaaz se user ka test baqi. Naya install ya API kharch nahi.
+    • "Ruko" = abhi wala kaam aur awaaz. Peeche kuch chal raha ho to chat
+      mein likh deta hai ke kya baqi hai. "Chup" kaam ke dauran = sirf
+      awaaz, kaam jaari. "Sab kaam rok do" = worker aur downloads bhi.
+    • Ek kaam rokna: Settings > Rokna aur ijazat mein har chalte kaam ka
+      apna ⏹, ya bol kar kaam ke lafz. Kai milein to pehle poochhta hai.
+    • Beech mein bolne par chup hona ON/OFF, aur "Jarvis" kehna kab
+      zaroori hai: kabhi nahi (default) / bolte ya kaam karte waqt /
+      hamesha. "Ruko" aur JARVIS ke sawal ka jawab har haal mein chalte hain.
+    • Rokne par chalti terminal command bhi foran khatam hoti hai.
+    USER KE TEST:
+[ ] A. Lamba kaam chalta ho, "chup": awaaz band, kaam poora ho.
+[ ] B. Download + koi sawal, phir "sab kaam rok do": dono rukein.
+[ ] C. Do downloads: Settings se ek rokein, doosra chalta rahe.
+[ ] D. Interrupt OFF: JARVIS baat poori kare, phir aap ka jawab de.
 
 [ ] main.py, jarvis/voice.py, jarvis/agent.py aur jarvis/worker.py mein
     bolna, foreground kaam aur background job ko alag control karein.
@@ -537,6 +573,36 @@ Maqsad — User aur JARVIS dono purani baat dhoond sakein. Sirf summary
 par bharosa karne ke bajaye asal paighaam, pehle/baad ka context aur
 source bhi mil sake.
 
+    NATEEJA (16 Dec 2026) — Bana (user ka hukm: Claude / Antigravity ki
+    tarah transcript). Offline test pass. Asli Gemini, banawati purani
+    baat-cheet: 5 sawal mein 5 sahi (5 se 16 s). User ka test baqi.
+    • jarvis/history.py. Har baat-cheet ki apni file: JARVIS Home › Chats
+      › tareekh-waqt.md. Us mein baatein aur JARVIS ke qadam nateeje ke
+      saath. Nayi file ＋ par ya 3 ghante khamoshi ke baad.
+    • JARVIS khud `history` tool se dhoondta, kholta aur parhta hai.
+      Purane hukm sirf record hain, dobara nahi chalte. Na mile to saaf
+      kehta hai.
+    • Dhoondna: Roman, Urdu, Hindi aur alag spelling (lafz ki awaaz se).
+      Fehrist PC par (SQLite, pehle se Python mein). Naap: ek saal ki
+      banawati chats mein ~0.35 s. Pehli dafa fehrist banna ~21 s.
+    • Dobara chalne par 3 ghante ke andar wahin se jaari.
+    • Settings > Baat-cheet: dhoondna, parhna, file, jaari, mitana (aur us
+      se bani memory), private baat-cheet, muddat, teen ON/OFF.
+    • Purani din wali files jaisi thin waisi hain, dhoondi bhi jati hain.
+    • Limits: project aur job ka alag filter nahi. Matlab se dhoondna
+      (bina milte lafz) JARVIS ke doosre alfaz aazmane se hota hai.
+      Private mein bhi baat Gemini ko jati hai. Mitane se woh wapas nahi
+      aata jo pehle Gemini ko ja chuka.
+    USER KE TEST:
+[ ] A. "Humne <koi purani baat> ka kya tay kiya tha?": tareekh ke saath.
+[ ] B. "Pichhli baat-cheet dekho aur wahin se aage karo."
+[ ] C. JARVIS band kar ke chalayein: chat mein aakhri baatein nazar aayein.
+    (16 Dec 14:18, log: restart par wohi baat-cheet jaari hui. Chat mein
+    nazar aana user dekhe.)
+[ ] D. "Yeh baat private rakho", kuch kahein, "private khatam": Baat-cheet
+    mein na mile.
+[ ] E. Settings > Baat-cheet: ek purani baat-cheet kholein aur mitayein.
+
 [ ] 06A. jarvis/core.py ki existing Chats/YYYY-MM-DD.md files read-only
     import karein. Purani file ka format na badlein. Jahan exact waqt
     ya session maloom na ho wahan andaza laga kar na dikhayen.
@@ -655,8 +721,25 @@ Jahan target doubtful ho, click karne se pehle rukna success hai.
       control pe koi aur window to nahi; ho to ruk kar dobara look.
     • Mouse hilaya to kaam rukta nahi: mouse 1.5 s ruke tak intezar
       (max 15 s), phir agla qadam aur JARVIS ko note.
-    • Baqi: Chrome/WhatsApp par asli test (user ki screen maine nahi
-      parhi), DPI/multi-monitor, Esc emergency stop, allowed apps.
+    NATEEJA (16 Dec 2026) — Baqi hissa bana (user ka hukm). Offline test
+    pass (naqli Esc, naqli windows). Asli Esc aur do monitor ka test baqi.
+    • Esc: jab tak narangi kinare dikhein, kisi bhi app mein Esc dabane se
+      mouse aur keyboard foran rukte hain, dabi key ya button chhoot jata
+      hai, koi late click nahi hota. Esc samne wali app ko bhi jata hai.
+    • User bole to JARVIS ke haath rukte hain, aur jo kaha woh agle qadam
+      se pehle sun leta hai.
+    • Settings > Rokna aur ijazat: kin apps mein chale (sab / siwaye /
+      sirf). Mana app na parhi jati hai, na dabayi; tasveer mein kaali.
+      Kab poochhe: Hifazat jaisa / bhejne se pehle hamesha / har click.
+    • Kisi cheez ke load hone ka intezar (max 30 s). Kai monitors: sirf
+      us monitor ki tasveer jis par kaam ho, is liye nishana saaf.
+    • Limit: yeh hadd mouse, keyboard aur screen par hai, files aur
+      terminal par nahi. Admin window samne ho to Windows Esc chhupa
+      sakta hai; tab "ruko" kahein.
+    USER KE TEST:
+[ ] A. JARVIS mouse chala raha ho, Esc dabayein: foran ruke.
+[ ] B. Ek app "Sab, siwaye" mein likhein, us mein kaam kehein: mana kare.
+[ ] C. "Bhejne se pehle hamesha": message bhejne se pehle poochhe.
 
 [ ] Existing jarvis/screen.py, tools.py aur overlay.py ko extend karein.
     Settings ka Computer Use ON/OFF, visible activity aur manual
@@ -794,6 +877,11 @@ PENDING  |  Aakhri phases. Filhaal koi design, install ya build nahi
 ======================================================================
 
 [ ] VISUAL INTERFACE AUR VISUAL HUB
+    16 Dec (user ka hukm): pehle 5 HTML designs, sirf shakal. Bane:
+    design/index.html (1 Saathi, 2 Pahaar, 3 Tota, 4 Khata, 5 Dial), har
+    ek ka apna icon. User ne paanchon radd kiye (16 Dec): design woh khud
+    kahin se layenge. Tab tak naya design nahi, pehle doosra qadam.
+    Live logs main screen se hat kar Settings ke andar jayenge.
     Existing interface jaisa hai waisa rahe. Baad mein design meeting,
     chat, worker progress, charts, diagrams aur in-app previews ka plan.
     Generated content ko PC actions ki ijazat na ho. Test readability,

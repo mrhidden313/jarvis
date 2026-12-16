@@ -385,7 +385,7 @@ core.settings["memory"] = True
 assert all(agent.REMEMBERS.search(t) for t in ("yaad rakhoongi ji", "Maine yaad rakh liya", "yaad kar liya hai", "I'll remember that"))
 assert not any(agent.REMEMBERS.search(t) for t in ("Mujhe yaad hai", "main yaad dila dungi", "yaad rakhiye ke kal chutti hai", "Do you remember?"))
 # a reply right after a step that failed, or whose result isn't known, goes back once: "sent" was said three times of messages that weren't
-for bad in ("Error: the text did NOT arrive", "Typed. It is not certain that it was sent: look before you report it.", tools.NO):
+for bad in ("Error: the text did NOT arrive", "Typed. It is not certain that it was sent: look before you report it.", "Its controls can't be read: look with a question.", tools.NO):
     assert agent._unkept("Ho gaya hai.", {"computer"}, ["ok", bad])[1].startswith("Aakhri qadam"), bad
 assert agent._unkept("Ho gaya hai.", {"computer"}, ["Error: no window", "Typed 5 characters, pressed Enter."]) is None
 assert agent._unkept("Yeh profile nahi mili. Kaun si kholun?", {"open_chrome"}, ["Error: no such profile"]) is None  # it asks: nothing is claimed
@@ -581,6 +581,8 @@ voice.sd.RawOutputStream, voice._live, core.KEYS = real_speaker, real_live, real
 import main
 from jarvis import bar, presence
 api = main.Api.__new__(main.Api)  # just the speaking part, without the window, mic or Gemini
+PLAIN = {"_task": "", "_hushed": -1, "_spoke": 0.0, "_unprivate": False, "_length": 0.0}
+api.__dict__.update(PLAIN)
 api._lines, api._turn, api._working, api._inbox, api._quiet = queue.Queue(), 2, 2, queue.Queue(), threading.Event()
 spoken_lines, real_say = [], voice.say
 voice.say = lambda text, gender, stopped, *_: spoken_lines.append(text) or "m"
@@ -670,6 +672,60 @@ for line, heard, works, ends, went in (("Kahani yeh hai.", ("hmm acha", 66), Fal
     assert sent == went and api._drop.is_set() == ends and not api._held.is_set() and noted_texts == (["aur woh bhi"] if ends else []), (line, heard, sent)
 api._line, busy[0] = None, False
 api._drop.clear()
+# Settings > Rokna: JARVIS isn't interrupted: its line goes on, the words join the task or come after it; "ruko" still ends it
+core.settings["interrupt"] = False
+for works, words, went, noted in ((True, "aur woh bhi", [], ["aur woh bhi"]), (False, "mausam batao", [], []), (False, "ruko", ["ruko"], [])):
+    api._line, busy[0], api._turn = "Kahani yeh hai.", works, 4
+    hands_free((words, 66))
+    assert sent == went and noted_texts == noted and not api._drop.is_set(), (words, sent, noted_texts)
+assert api._inbox.get_nowait() == (4, "mausam batao", "user") and api._inbox.empty()
+core.settings["interrupt"], api._line = True, None
+# when "Jarvis" has to be in a sentence: never; only while it talks or works; always, but for the answer right after JARVIS's own words
+for wake, quiet, spoke, words, taken in (("never", False, 0, "kuch karo", True), ("talking", True, 0, "kuch karo", True), ("talking", False, 0, "kuch karo", False),
+                                         ("talking", False, 0, "Jarvis kuch karo", True), ("talking", False, 0, "جاروس کچھ کرو", True), ("always", True, 60, "kuch karo", False),
+                                         ("always", True, 5, "doosri wali", True), ("always", False, 5, "kuch karo", False), ("always", False, 60, "ruko", True)):
+    core.settings["wake"], api._spoke = wake, time.time() - spoke
+    (api._quiet.set if quiet else api._quiet.clear)()
+    sent[:] = []
+    api._heard(words, 66)
+    assert sent == ([words] if taken else []), (wake, quiet, spoke, words, sent)
+core.settings["wake"] = "never"
+# orders to end everything, and orders to be quiet, in any script and nothing else in them
+for text, ends in (("sab kaam rok do", True), ("Jarvis sab kuch band kar do kaam", True), ("stop everything", True), ("سب کام روک دو", True), ("सब काम रोक दो", True), ("sab band karo", False),
+                   ("sab mat roko", False), ("ruko", False), ("sab kaam rok kar report likho", False), ("saare downloads dikhao", False)):
+    assert voice.stops_all(text) is ends, text
+for text, hush in (("chup ho jao", True), ("apni awaaz band karo", True), ("bolna band karo Jarvis", True), ("چپ ہو جاؤ", True), ("ख़ामोश", True), ("awaaz barhao", False), ("chup chap file kholo", False)):
+    assert voice.hushes(text) is hush, text
+# what they do: "chup" silences the rest of the task's lines and the task goes on; "sab kaam rok do" ends the task, the jobs and the downloads
+ender = main.Api.__new__(main.Api)
+ender.__dict__.update(PLAIN)
+ender._lines, ender._turn, ender._working, ender._inbox, ender._quiet, ender._drop = queue.Queue(), 5, 5, queue.Queue(), threading.Event(), threading.Event()
+ender._held, ender._line, ender._unheard, ender._task = threading.Event(), "Dekh raha hoon.", "", "report likho"
+ender._agent = SimpleNamespace(busy=lambda: True)
+ended_jobs, real_worker_cancel, real_recent = [], main.worker.cancel, main.worker.recent
+main.worker.cancel, main.worker.recent = ended_jobs.append, lambda: [{"id": "w1", "goal": "site banao", "status": "running"}, {"id": "w2", "goal": "purana", "status": "done"}]
+tools._jobs[91] = {"title": "Film", "files": set(), "done": 0, "total": 0, "state": "downloading", "stop": threading.Event()}
+ender.send("chup ho jao")
+assert ender._turn == 5 and ender._hushed == 5 and ender._drop.is_set() and ender._inbox.empty()
+assert [j["id"] for j in ender.running()] == ["now", "w1", "#91"]
+ender.stop_one("#91")
+assert tools._jobs[91]["stop"].is_set() and ender._turn == 5 and not ended_jobs  # that one alone
+tools._jobs[91]["stop"].clear()
+ender.send("sab kaam rok do")
+assert ender._turn == 6 and ended_jobs == ["w1"] and tools._jobs[91]["stop"].is_set() and ender._lines.get_nowait()[:2] == (6, "Sab rok diya.")
+del tools._jobs[91]
+main.worker.cancel, main.worker.recent = real_worker_cancel, real_recent
+said_after, real_say = [], voice.say  # a line of the silenced turn isn't spoken; a reminder after it is
+voice.say = lambda text, *_: said_after.append(text) or "m"
+ender._hushed, ender._line = 6, None
+threading.Thread(target=ender._speaker, daemon=True).start()
+for line in ((6, "nahi", False), (6, "yeh bhi nahi", True), (6, "Chai ka waqt.", True)):
+    ender._lines.put(line)
+until = time.time() + 3
+while not said_after and time.time() < until:
+    time.sleep(0.02)
+assert said_after == ["Chai ka waqt."]
+voice.say = real_say
 # the mic is open again while the last words are still being understood, and the voice stays held by the words that came meanwhile
 order, api._held = [], threading.Event()
 def slow_read(text, level):
@@ -765,6 +821,7 @@ other.use(""), key.use("")
 hotkey.held = real_held
 # held = one recording, released = sent, whoever started it; a second button meanwhile starts nothing; hands-free needs none, Mute does
 talker = main.Api.__new__(main.Api)
+talker.__dict__.update(PLAIN)
 talker._ptt, talker._turn, talker._muted, talker._key_t, talker._key_test = (False, 0), 0, False, 0, None
 talker._mic, talker._voices, talker._known = None, main.deque(maxlen=10), {}
 takes, gone = [], []
@@ -1006,7 +1063,7 @@ assert core.DATA == Path(os.environ["JARVIS_HOME"]) and all(d.is_dir() for d in 
 
 # feature switches: a feature switched off in Settings takes its tool away; computer use and the worker start off
 names = lambda: [f.__name__ for f in tools.active()]
-assert len(tools.ALL) == 20 and "quiet_time" not in names() and "computer" not in names() and "worker" not in names() and "web_search" in names()
+assert len(tools.ALL) == 21 and "quiet_time" not in names() and "computer" not in names() and "worker" not in names() and "web_search" in names()
 core.settings["search"], core.settings["computer"], core.settings["worker"] = False, True, True
 assert "web_search" not in names() and "computer" in names() and "worker" in names()
 assert "# Skill: the background worker" in Agent()._system()  # the worker's skill rides along only while the worker is on
@@ -1059,8 +1116,7 @@ assert core.MEMORY.read_text(encoding="utf-8") == f"<!-- note -->\n- Chai pasand
 tools.memory(action="secret", note="khata app password: chabi:88y")  # the new one takes its place
 assert core.secrets() == {"khata app password": "chabi:88y"}
 system = Agent()._system()
-assert "{{khata app password}}" in system and "chabi" not in system and "[SECRET]" not in system and "Lahore" in system and "{{like this}}" in system
-assert tools.memory(action="reveal", note="khata") == "khata app password: chabi:88y" and tools.memory(action="reveal", note="bank").startswith("Error: no secret")
+assert "{{khata app password}}" in system and "chabi" not in system and "[SECRET]" not in system and "Lahore" in system and "{{Example password}}" in system
 # the email with the password of one account: only when the user agrees, also when it comes in two steps
 assert tools.memory(action="secret", note="Khata email: a.b@mail.com").startswith("NOT saved") and len(asked) == 1 and len(core.secrets()) == 1
 assert tools.memory(action="secret", note="Dukan: c@mail.com / raaz99").startswith("NOT saved") and len(asked) == 2
@@ -1467,7 +1523,7 @@ except ValueError as e:
 # words find a control by name, else Gemini's point on a screenshot (0-1000, y first); a moved mouse is waited for, not a stop
 hands, pointer, real_screen, real_overlay = [], [(500, 500)], {n: getattr(screen, n) for n in ("grab", "cursor", "click", "type_text", "press")}, tools.overlay
 real_uia = {n: getattr(uia, n) for n in ("front", "windows", "controls", "activate", "shows", "fraction", "find_window", "close", "typing_secret", "tabs", "address_bar", "focus", "in_front",
-                                               "pointer_over", "middle", "gone", "dialog")}
+                                               "pointer_over", "middle", "gone", "dialog", "monitor", "place")}
 chat = uia.Window(7, "Chats - Messenger", "Chrome Beta")
 desk = {"front": chat, "acts": [uia.Control("field", "Message", "", (0, 0, 100, 20)), uia.Control("button", "Send", "", (900, 500, 1000, 540))],
         "reads": [uia.Control("text", "Assalam o alaikum", "", (0, 100, 300, 120))], "covered": False, "page": True}
@@ -1478,7 +1534,8 @@ uia.gone, uia.dialog, real_late, tools.LATE = lambda hwnd: hwnd in closed, lambd
 uia.activate, uia.shows = lambda hwnd: hands.append(("front", hwnd)) or True, lambda hwnd, c: not desk["covered"]
 real_settle, tools.SETTLE = tools.SETTLE, (0, 0)
 uia.fraction, uia.typing_secret, uia.tabs = lambda x, y: (x / 1000, y / 1000), lambda: False, lambda hwnd: []
-screen.grab, screen.cursor = lambda: b"jpeg", lambda: pointer[0]
+screen.grab, screen.cursor = lambda *_: b"jpeg", lambda: pointer[0]
+uia.monitor = lambda hwnd: (0, 0, 1000, 1000)
 screen.click = lambda x, y, button="left", times=1: hands.append(("click", round(x, 3), round(y, 3), button, times))
 # the keyboard: keys go to the window that has it ("jarvis" after the user pressed its mic), and there into the field that has the focus
 keys = {"to": 7, "in": uia.Control("field", "Message", "", (0, 0, 0, 0)), "held": "", "keeps": False, "deaf": False}
@@ -1609,10 +1666,43 @@ keys["in"] = chat_box
 told = tools.computer(action="type", target="1", text="{{Messenger PIN}}", enter=True)  # into a chat: no
 assert told.startswith("Error: nothing was typed. The user said no") and ("type", "raaz4417") not in hands and "Message to Amna" in asked[0] and "raaz" not in asked[0]
 assert tools.computer(action="type", target="1", text="pin raaz4417 hai").startswith("Error: nothing was typed. The user said no")  # nor when the model knows the value
-assert "no secret is saved as 'bank'" in tools.computer(action="type", target="1", text="{{bank}}") and len(asked) == 2
 approve[0], keys["held"] = True, ""
 assert tools.computer(action="type", target="1", text="{{Messenger PIN}}").startswith("Typed 8 characters") and ("type", "raaz4417") in hands  # the user allowed it
+# one that isn't saved (the user's rule, 16 Dec): JARVIS asks for it in a box of its own and puts it in; the value is in no result, log line or chat
+real_password, boxes, given = core.password, [], [("lock9931", False)]
+core.password = lambda name, place, again=False: boxes.append((name, place, again)) or given[0]
+tools._request["typed"], asked[:], hands[:], logged[:] = set(), [], [], []
+keys["in"] = uia.Control("password field", "PIN", "", (0, 0, 0, 0))
+told = tools.computer(action="type", target="3", text="{{Ledger password}}", enter=True)
+assert ("type", "lock9931") in hands and "lock9931" not in told + "".join(logged) and not asked and [b[0] for b in boxes] == ["Ledger password"] and not boxes[0][2], (told, boxes)
+assert "lock9931" not in core.MEMORY.read_text(encoding="utf-8") and core.secrets()["Ledger password"] == "lock9931"  # not ticked: known for now, in no file
+assert core.hide("woh lock9931 hai") == "woh ••• hai" and "lock9931" not in core.redact("lock9931")
+given[0] = ("lock9932", True)  # typed a second time in the same turn: the first one was refused, so the user is asked again; ticked: kept
+tools.computer(action="type", target="3", text="{{Ledger password}}", enter=True)
+assert boxes[-1][2] and ("type", "lock9932") in hands and core._kept()["Ledger password"] == "lock9932" and core.secrets()["Ledger password"] == "lock9932"
+given[0] = ("", False)
+told = tools.computer(action="type", target="3", text="{{Attic code}}")
+assert told.startswith("Error: nothing was typed") and "Attic code" in told and "Attic code" not in core.secrets()
+core.save_secret("Ledger admin password", "lock9940")
+assert "several are saved" in tools.computer(action="type", target="3", text="{{ledger}}") and boxes[-1][0] == "Attic code"  # two of them: the user says which
+core.password = real_password
+# the box itself: digits said out loud answer it, a yes does not, "nahi" closes it; other words are left for the keyboard
+def ask_box(*said):
+    out = []
+    asker = threading.Thread(target=lambda: out.append(core.password("Attic code", "PIN")))
+    asker.start()
+    while not core.password_open():
+        time.sleep(0.01)
+    took = [core.reply(s) for s in said]
+    if core.password_open():
+        core.give(core.password_open(), "", False)
+    asker.join(5)
+    return took, out[0][0]
+assert ask_box("haan", "code hai 4 4 1 7") == ([False, True], "4417") and ask_box("4417 likho") == ([True], "4417") and ask_box("nahi") == ([True], "")
+assert ask_box("aaj mausam kaisa hai") == ([False], "") and not core.password_open()
 core.log, uia.address, approve[0], asked[:] = real_log, real_address, False, []
+core._told.clear()
+tools._request["typed"] = set()
 keys.update({"in": search, "held": ""}), core.MEMORY.write_text("- Chai\n", encoding="utf-8")
 desk["acts"].pop()
 assert "no [9] in the last look" in tools.computer(action="click", target="9")
@@ -1624,6 +1714,10 @@ hands[:] = []
 told = tools.computer(action="click", target="the blue icon")  # Gemini, and the result tells what is at that spot
 assert told.startswith("Did click on the blue icon. No control has that name; it was looked for on a picture, and what is at that spot is not known.")
 assert ("click", 0.75, 0.25, "left", 1) in hands
+uia.monitor, hands[:] = lambda hwnd: (1000, 0, 3000, 1000), []  # the window is on the second monitor: only that one is on the picture, the point is put back there
+tools.computer(action="click", target="the blue icon")
+assert ("click", 2.5, 0.25, "left", 1) in hands
+uia.monitor = lambda hwnd: (0, 0, 1000, 1000)
 hands[:] = []  # several controls with the name: no guess between them, their numbers instead; the number may come as a bare number
 desk["acts"] += [uia.Control("item", "Amna 6:08 pm", "", (700, 200, 800, 300)), uia.Control("button", "Contact info Amna", "", (0, 60, 90, 90))]
 told = tools.computer(action="click", target="amna")
@@ -2032,6 +2126,26 @@ assert tools.youtube(action="pause") == 'Paused now: "Song one". Other tabs that
 runs["deaf"] = True
 assert "did not take the order" in tools.youtube(action="pause", query="song one") and bro[0][3] == 0
 assert tools._tab_line("Song one", True, True) == "Song one (showing) (plays sound)"
+# the same title twice, in one window or two: the one that plays is paused, or closed, without a question
+bro[:] = [[100, "Chrome Beta", [["Gana - YouTube", "youtube.com/a"], ["Gana - YouTube", "youtube.com/b"], ["Notes", "x.org"]], 2, ""]]
+twins = {"youtube.com/a": False, "youtube.com/b": True}
+uia.tabs = lambda h: [uia.Tab(t.title, t.selected, t.element, twins.get(win_of(h)[2][t.element[1]][1], False)) for t in bro_tabs(h)]
+
+
+def twin_button(h, name, press=False):
+    here = win_of(h)[2][win_of(h)[3]][1]
+    if name != "ytp-play-button" or here not in twins:
+        return ""
+    said = "Pause (k)" if twins[here] else "Play (k)"
+    twins[here] ^= press
+    return said
+
+
+uia.page_part = twin_button
+assert tools.youtube(action="pause", query="gana").startswith('Paused now: "Gana - YouTube"') and not any(twins.values())
+twins["youtube.com/b"], saved_mode, core.settings["mode"] = True, core.settings["mode"], "none"
+assert tools._close_tab("gana").startswith('Closed the tab "Gana - YouTube".') and [t[1] for t in bro[0][2]] == ["youtube.com/a", "x.org"]
+core.settings["mode"] = saved_mode
 uia.tabs, uia.page_part, bro[:] = bro_tabs, real_part, kept_bro
 tools.sound.player, tools.START, uia.front = real_player, real_start, real_front
 assert tools.youtube(action="play", query="YouTube").startswith("youtube.com was already open") and bro[0][2][1][0] == "YouTube 2"  # the site, no video
@@ -2155,6 +2269,11 @@ tools._yt_download("https://youtu.be/film", False, n)
 assert sorted(p.name for p in core.DOWNLOADS.glob("Film*")) == ["Film.mp4"] and not events
 assert tools.youtube(action="downloads").endswith(f"#{n} 'https://youtu.be/film': cancelled, its unfinished files deleted")
 assert tools.youtube(action="cancel").startswith("Error: no running download")
+one, two = start("Pehli film"), start("Doosri film")  # two at once: never both for an order that names none
+assert "Ask which one" in tools.youtube(action="cancel") and not tools._jobs[one]["stop"].is_set() and not tools._jobs[two]["stop"].is_set()
+assert tools.youtube(action="cancel", query="doosri") == f"Cancelling: #{two}." and not tools._jobs[one]["stop"].is_set()
+assert tools.youtube(action="cancel", query="all").count("#") == 2 and tools._jobs[one]["stop"].is_set()
+del tools._jobs[one], tools._jobs[two]
 (core.DOWNLOADS / "Film.mp4").unlink()
 core.event, yt_dlp.YoutubeDL = real_event, real_ydl
 
@@ -2298,7 +2417,146 @@ for gap, mark in [(5 * 3600, "the user was away 5 hours"), (3 * 86400, "the user
 core.last_activity = time.time() - 7200  # chats: every message goes into Chats/<date>.md, and the gap before the user's message is measured
 core.transcript("you", "Salam")
 core.transcript("jarvis", "Wa alaikum salam")
-assert 7190 < core.away < 7300 and "you:** Salam\n\n" in (core.CHATS / f"{time.strftime('%Y-%m-%d')}.md").read_text(encoding="utf-8")
+assert 7190 < core.away < 7300 and "you:** Salam\n\n" in core.conversation.read_text(encoding="utf-8") and core.conversation.stem.startswith(time.strftime("%Y-%m-%d-"))
+# past conversations (Feature 06): a transcript each; a new one after ＋ or hours of silence
+from jarvis import history
+for old_chat in core.CHATS.glob("*.md"):
+    old_chat.unlink()
+core.conversation = None
+core.transcript("you", "pehli baat")
+first = core.conversation
+core.transcript("step", "list_folder(folder='Desktop') → 3 items")
+core.last_activity -= core.GAP + 5
+core.transcript("you", "naya din")
+second = core.conversation
+assert first != second and "naya din" not in first.read_text(encoding="utf-8") and [m[1] for m in history.read(first)] == ["you", "step"]
+first.unlink(), second.unlink()
+def chat_of(name, *said):
+    (core.CHATS / f"{name}.md").write_text("".join(f"**{at} {who}:** {text}\n\n" for at, who, text in said), encoding="utf-8")
+chat_of("2026-11-03", ("10:05", "you", "dukan ke board ka rang kya ho"), ("10:06", "jarvis", "Neela rang tay hua."))  # a day file from before: no date in its lines
+chat_of("2026-12-01-0900", ("2026-12-01 09:00", "you", "پشاور کی دکان کا کرایہ لکھو"), ("2026-12-01 09:01", "step", "run_command(command='x') → ok"),
+        ("2026-12-01 09:02", "jarvis", "Likh diya:\n\n- kiraya 40 hazar\n- tareekh 5"))
+chat_of("2026-12-05-2350", ("2026-12-05 23:50", "you", "mausam kaisa hai"), ("2026-12-06 00:10", "jarvis", "Thand hai."))
+core.conversation = None
+ids = lambda hits: [h["id"] for h in hits]
+assert ids(history.listing()) == ["2026-12-05-2350", "2026-12-01-0900", "2026-11-03"] and ids(history.listing("2026-12-06")) == ["2026-12-05-2350"]
+assert ids(history.listing(until="2026-11-30")) == ["2026-11-03"]
+for wanted in ("Peshawar", "Pishawar kraya", "पेशावर", '"پشاور کی دکان"'):  # any script, any spelling; in quotes word for word
+    assert ids(history.search(wanted))[0] == "2026-12-01-0900", wanted
+assert history.search("kiraya", who="jarvis")[0]["text"].endswith("- tareekh 5")  # several paragraphs are one message
+assert not history.search("board", since="2026-12-01") and ids(history.search("board", until="2026-11-30")) == ["2026-11-03"] and not history.search("helicopter")
+core.settings["history"] = False  # so that these calls write no steps of their own
+told = tools.history(action="search", words="board rang")
+assert "2026-11-03 10:05 you: dukan ke board" in told and "jarvis: Neela rang" in told and "a record of then" in told
+assert "Nothing in the past conversations" in tools.history(action="search", words="helicopter") and "words is empty" in tools.history(action="search")
+assert "[3 · 2026-12-01 09:02 jarvis] Likh diya" in tools.history(action="open", conversation="2026-12-01-0900", at="3")
+assert "there is no conversation" in tools.history(action="open", conversation="../memory") and "nothing is kept" in tools.history(action="open")
+assert tools.history(action="list").count("begins:") == 3
+history.INDEX.write_bytes(b"broken index, not a database at all" * 50)  # made anew from the files
+assert ids(history.search("board")) == ["2026-11-03"]
+core.settings["history"] = True
+core.transcript("you", "dukan ke board wali baat kya thi")  # the question itself is no find; a new message is found at once
+assert "wali baat kya thi" not in history.find("board rang") and len(history.search("board")) == 2
+here = core.conversation
+# go on with an earlier one: its end is read, and new words go into its file; a day file stays as it is, the words begin a new transcript
+told = tools.history(action="resume", conversation="2026-12-01-0900")
+assert "kiraya 40 hazar" in told and "do not repeat it" in told
+core.transcript("you", "haan aage")
+assert core.conversation.stem == "2026-12-01-0900" and history.read(core.conversation)[-1][2] == "haan aage"
+day_before = (core.CHATS / "2026-11-03.md").read_bytes()
+history.resume("2026-11-03"), core.transcript("you", "aur board")
+assert (core.CHATS / "2026-11-03.md").read_bytes() == day_before and core.conversation.stem not in ("2026-11-03", "2026-12-01-0900")
+# after a restart the brain has the end of the conversation that goes on; switched off in Settings, nothing of the past goes to it
+core.conversation, brain = core.CHATS / "2026-12-01-0900.md", Agent()
+assert brain.recall() and "kiraya 40 hazar" in brain.summary and any("haan aage" in r for r in brain.recent) and "# Past conversations" in brain._system()
+assert "2026-12-05-2350" in brain._system() and "earlier" not in brain._system().split("The latest past conversations")[0][-50:]
+core.settings["history_recall"] = False
+assert "2026-12-05-2350" not in brain._system()
+core.settings["history_recall"], core.settings["history_search"] = True, False
+assert "# Past conversations" not in brain._system() and tools.history not in tools.active() and "looking things up in past conversations" in brain._system()
+core.settings["history_search"] = True
+# a private talk: in no transcript, not in the log, nothing into the memory; then JARVIS is back where it was
+size, log_size, memory_was = core.conversation.stat().st_size, core.LOG.stat().st_size, core.MEMORY.read_text(encoding="utf-8")
+core.settings["private"] = True
+core.transcript("you", "raaz ki baat nimbu"), core.log("you", "raaz ki baat nimbu")
+assert core.conversation.stat().st_size == size and "nimbu" not in core.LOG.read_bytes()[log_size:].decode("utf-8", "replace")
+assert "private talk" in tools.memory(action="add", note="nimbu pasand hai") and core.MEMORY.read_text(encoding="utf-8") == memory_was and "private talk" in brain._system()
+core.settings["private"] = False
+keeper = main.Api.__new__(main.Api)
+keeper.__dict__.update(PLAIN)
+working = [True]
+keeper._agent, keeper._unheard = SimpleNamespace(busy=lambda: working[0], recall=lambda: working.append("recalled"), reset=lambda: working.append("reset")), ""
+keeper.private(True)
+assert core.settings["private"]
+keeper.private(False)
+assert core.settings["private"] and keeper._unprivate  # asked for by voice: only after the reply
+working[0] = False
+keeper.private(False)
+assert not core.settings["private"] and working[1:] == ["recalled"] and not keeper._unprivate
+# deleting one: gone from the search too, and, if the user wants, what the memory took from it alone
+core.MEMORY.write_text("- Kiraya 40 hazar hai (2026-12-01 09:02)\n- Chai pasand hai (2026-10-01 08:00)\n", encoding="utf-8")
+assert keeper.history_linked("2026-12-01-0900") == 1
+keeper.history_delete("2026-12-01-0900", True)
+assert not history.search("kiraya 40") and not (core.CHATS / "2026-12-01-0900.md").exists() and core.conversation is None and working[-1] == "reset"
+assert "Chai pasand" in core.MEMORY.read_text(encoding="utf-8") and "Kiraya" not in core.MEMORY.read_text(encoding="utf-8")
+# older than the user keeps them: never = none; counted before it is done
+chat_of("2025-01-05-1000", ("2025-01-05 10:00", "you", "bohat purani"))
+assert not history.older("0") and history.older("12") == ["2025-01-05-1000"] and keeper.history_old("12") == 1
+core.settings["history_keep"] = "12"
+keeper._prune()
+assert "2025-01-05-1000" not in ids(history.listing()) and "2026-12-05-2350" in ids(history.listing())
+core.settings["history_keep"] = "0"
+core.settings["history"] = False  # switched off: nothing is written, what is there stays
+before = len(history.listing())
+core.transcript("you", "yeh na likho")
+assert len(history.listing()) == before
+core.settings["history"], core.conversation = True, None
+core.MEMORY.write_text(memory_was, encoding="utf-8")
+assert keeper.history_list("mausam")[0]["what"].startswith("you: mausam") and keeper.history_list()[0]["id"] == history.listing()[0]["id"] and "Thand hai" in keeper.history_show("2026-12-05-2350")
+# the emergency stop: Esc counts only while JARVIS has the mouse and keyboard, and not its own press of it; nothing is pressed after a stop
+from jarvis import hotkey
+keys_down, stops, real_user32 = [0], [], hotkey.user32
+hotkey.user32 = SimpleNamespace(GetAsyncKeyState=lambda key: keys_down[0] if key == hotkey.ESC else 0)
+guard = hotkey.Escape(lambda: stops.append(1))
+keys_down[0] = 0x8000
+time.sleep(0.1)
+assert not stops
+screen.own_esc = time.time()
+guard.watch(True), time.sleep(0.1)
+assert not stops
+screen.own_esc = 0
+time.sleep(0.15)
+assert stops == [1]  # once, though the key is still down
+hotkey.user32, pressed, real_input = real_user32, [], screen.user32
+screen.user32 = SimpleNamespace(SendInput=lambda n, *_: pressed.append(n) or n, GetSystemMetrics=lambda i: 1000, SetCursorPos=lambda *_: 1)
+real_halt, screen.halt = screen.halt, lambda: "the user stopped the work" if len(pressed) >= 3 else ""
+try:
+    screen.drag(0.1, 0.1, 0.9, 0.9)
+    raise AssertionError("expected the drag to end")
+except screen.Halted:
+    assert len(pressed) == 4  # three steps, then only the button let go
+screen.halt, screen.user32 = real_halt, real_input
+# the apps the user keeps from JARVIS: not read, not worked in, their windows black on a picture
+allowed_before = {k: core.settings[k] for k in ("computer_scope", "computer_apps")}
+bank, editor = uia.Window(11, "Khata", "Bank App"), uia.Window(12, "notes.txt", "Notepad")
+real_place, uia_front, uia_windows, real_presence = uia.place, uia.front, uia.windows, tools.presence.front
+uia.place, uia.front, uia.windows, tools.presence.front = (lambda h: (0, 0, 10, 10) if h == 12 else (5, 0, 20, 10)), lambda: bank, lambda own=None: [editor, bank], lambda h: ""
+core.settings.update(computer_scope="except", computer_apps="bank app")
+assert tools._barred(bank) and not tools._barred(editor) and "kept from you" in tools._named(bank) and "Khata" not in tools._named(bank)
+try:
+    tools._front()
+    raise AssertionError("expected the window to be kept")
+except LookupError as e:
+    assert "does not allow" in str(e)
+real_grab, screen.ImageGrab = screen.ImageGrab, SimpleNamespace(grab=lambda area, all_screens: Image.new("RGB", (20, 10), "white"))
+shot = Image.open(io.BytesIO(screen.grab((0, 0, 20, 10), tools._covered())))
+assert shot.getpixel((2, 5))[0] > 200 and shot.getpixel((17, 5))[0] < 60  # the editor lies in front and shows, the bank's window is black
+core.settings.update(computer_scope="only", computer_apps="Notepad")
+assert tools._barred(bank) and not tools._barred(editor)
+core.settings.update(computer_scope="all")
+assert not tools._barred(bank) and tools._covered() == ()
+screen.ImageGrab, uia.place, uia.front, uia.windows, tools.presence.front = real_grab, real_place, uia_front, uia_windows, real_presence
+core.settings.update(allowed_before)
 
 # events (a reminder due, a download done) wait their turn without stopping the work, and take the turn current when they run;
 # a message overtaken by a newer one goes along with it (nothing said is lost); one overtaken only by a stop word is called off
@@ -2456,6 +2714,13 @@ events.clear()
 tools.worker(action="start", task="SLOW second page")
 assert until(lambda: worker._jobs["w3"]["status"] == "running" and worker._jobs["w3"]["steps"])
 assert tools.worker(action="cancel", job="w3") == "Stopping job w3."
+real_jobs, worker._jobs = worker._jobs, {f"w{n}": {"id": f"w{n}", "goal": goal, "status": state} for n, (goal, state) in enumerate(
+    (("Build the shop site", "running"), ("Write the shop report", "running"), ("Sort photos", "done")), 1)}  # by words of its goal, or the only one there is
+assert worker._meant("report")[0]["id"] == "w2" and worker._meant("photos")[0]["id"] == "w3" and worker._meant("2")[0]["id"] == "w2"
+assert "several jobs fit" in worker._meant("shop")[1] and "several jobs fit" in worker._meant("")[1] and "no job fits" in worker._meant("kitchen")[1]
+worker._jobs["w2"]["status"] = "done"
+assert worker._meant("")[0]["id"] == "w1"
+worker._jobs = real_jobs
 assert until(lambda: worker._jobs["w3"]["status"] == "cancelled") and not events and "not running" in tools.worker(action="cancel", job="w3")
 
 # approvals follow the Hifazat mode: risky + Nahi refuses the command, "never ask" allows it; never "always"

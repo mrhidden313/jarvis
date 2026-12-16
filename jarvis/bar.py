@@ -88,6 +88,8 @@ class Bar:
             self._send(text=data["text"][:200])
         elif event == "confirm":
             self._send(ask=data["command"][:2000], id=data["id"])
+        elif event == "password":
+            self._send(text=f"🔒 {data['name']} JARVIS ki window mein type karein")
         elif event == "confirmed":
             self._send(ask="")
 

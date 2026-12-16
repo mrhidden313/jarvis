@@ -5,7 +5,7 @@ The files are the truth: the user may change or delete them at any time, by hand
 import difflib, hashlib, json, re, shutil, threading, time
 from typing import Literal
 from pydantic import BaseModel
-from . import core
+from . import core, history
 
 NOTES = core.DATA / "Memory"
 BACKUPS, STATE = NOTES / "Backups", NOTES / "state.json"
@@ -16,7 +16,7 @@ CHUNK = {"cloud": 24_000, "local": 8_000}  # letters of chat in one review; the 
 NOTES_ROOM = 12_000  # letters of existing notes that go along
 SECTIONS = {"purpose": "Maqsad", "outcome": "Nateeja", "decision": "Faisle aur wajah", "source": "Sources", "question": "Baqi sawal", "next": "Agla qadam"}
 PIN = "<!-- pinned -->"
-MESSAGE = re.compile(r"\*\*(\d\d:\d\d) (\w+):\*\* (.*?)\n\n(?=\*\*\d\d:\d\d |\Z)", re.S)
+MESSAGE = re.compile(r"\*\*(?:(\d{4}-\d\d-\d\d) )?(\d\d:\d\d) (\w+):\*\* (.*?)\n\n(?=\*\*(?:\d{4}-\d\d-\d\d )?\d\d:\d\d |\Z)", re.S)
 WHEN = re.compile(r"(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d)")
 SMALL = frozenset("hai hain tha thi the aur hota hoti karta karti karte kar raha rahi rahe mein main par liye unhein unko unka unki user the and for with that this wants likes "
                   "mera meri mere mujhe aap apna apni apne kya yeh woh bhi nahi".split())
@@ -185,12 +185,10 @@ def pending():
 def recall(what):
     """A note by its title, or the messages around a moment in the chats ("2026-12-16 00:05")."""
     if when := WHEN.search(what):
-        path = core.CHATS / f"{when[1]}.md"
-        said = MESSAGE.findall(path.read_text(encoding="utf-8")) if path.exists() else []
-        at = next((i for i, m in enumerate(said) if m[0] >= when[2]), None)
-        if at is None:
+        if not (there := history.moment(f"{when[1]} {when[2]}")):
             return f"Nothing was said at {when[0]}."
-        return f"From the chat of {when[1]}:\n" + "\n".join(f"[{t} {who}] {text}" for t, who, text in said[max(0, at - 4):at + 9])
+        path, said, at = there
+        return f"From the conversation {path.stem}:\n" + "\n".join(f"[{t[11:]} {who}] {core.redact(text, said=True)}" for t, who, text in said[max(0, at - 4):at + 9])
     heads, wanted = listing(), _words(what)
     hits = [h for h in heads if h["title"].lower() == what.strip().lower()] or [h for h in heads if wanted and wanted <= _words(h["title"])] \
         or [h for h in heads if wanted & _words(h["title"])]
@@ -218,6 +216,34 @@ def remove(phrase, backed=False):
                 forget(line)
         count += max(len(gone), 1)
     return count
+
+
+def linked(times):
+    """The lines that rest only on what was said at these moments: [(file, line)]; memory.md counts as a file."""
+    paths = [core.MEMORY, *_files()] if core.MEMORY.exists() else _files()
+    whole = lambda path: "\n".join(_facts()[0]) if path == core.MEMORY else path.read_text(encoding="utf-8")
+    return [(path, line) for path in paths for line in whole(path).split("\n")
+            if line.startswith("- ") and (said := [" ".join(m) for m in WHEN.findall(line)]) and times.issuperset(said)]
+
+
+def forget_chat(name, times, lines):
+    """A conversation was deleted (history.delete). lines: what the memory took from it goes too. Returns how many lines went."""
+    state = _state()
+    state["seen"].pop(name, None)
+    _keep(state)
+    gone = linked(times) if lines else []
+    if gone:
+        backup("baat-cheet mitane se pehle")
+    for path in {path for path, _ in gone}:
+        out = {line for p, line in gone if p == path}
+        if path == core.MEMORY:
+            facts, box = _facts()
+            _save_facts([line for line in facts if line not in out], box)
+        else:
+            core.save(path, "\n".join(line for line in path.read_text(encoding="utf-8").split("\n") if line not in out))
+    for _, line in gone:
+        forget(line)
+    return len(gone)
 
 
 def delete(name):
@@ -290,8 +316,10 @@ def _heard(state, room):
         for m in MESSAGE.finditer(text):
             if room <= 0:
                 break
-            said.append((f"{path.stem} {m[1]}", m[2], core.redact(m[3].strip(), said=True)))
-            room, end = room - len(m[0]), m.end()
+            if m[3] != "step":  # what JARVIS pressed is for looking up, not for remembering
+                said.append((f"{m[1] or path.stem[:10]} {m[2]}", m[3], core.redact(m[4].strip(), said=True)))
+                room -= len(m[0])
+            end = m.end()
         else:
             seen[path.name] = len(data)
             continue
@@ -382,6 +410,7 @@ def _apply(plan, heard):
     """Write down what holds of the plan. Returns what changed, in a few words."""
     state, everything = _state(), "\n".join(text for _, _, text in heard)
     source = lambda n: heard[n - 1][:2] if 0 < n <= len(heard) else ("", "")  # (when, who) of the message a line rests on
+    chat = lambda when: there[0].name if (there := history.moment(when)) else f"{when[:10]}.md"  # the transcript it stands in
     tidy = lambda text: " ".join(text.split()).lstrip("-• ")
     fits = lambda text, when: text and safe(text) and not core.EMAIL.search(text) and not _gone(text, when or "9999", state)
     (facts, box), files, counts = _facts(), {}, {"nayi baat": 0, "durust": 0}
@@ -418,7 +447,7 @@ def _apply(plan, heard):
             if x.section == "decision" and at and who == "you":
                 text += f" (pehle: {'; '.join(_plain(lines[i]) for i in at)})"
             whose = "aap ne kaha" if who == "you" else url or "JARVIS ka kehna, tasdeeq nahi hui"
-            line = f"- {text} ([{when}](../Chats/{when[:10]}.md), {whose}{f', {url}' if url and url != whose else ''})" if who \
+            line = f"- {text} ([{when}](../Chats/{chat(when)}), {whose}{f', {url}' if url and url != whose else ''})" if who \
                 else f"- {text}" + " ".join(m[0] for i in at if (m := re.search(r"\s*\(\[\d{4}-.*$", lines[i])))  # joined: every source stays
             lines = [y for i, y in enumerate(lines) if i not in at]
             _insert(lines, SECTIONS[x.section], line)
