@@ -72,6 +72,7 @@ core.settings["mode"], asked[:] = "risky", []
 core.settings["vad"] = False  # these fake levels aren't a voice: the loudness check first, Silero below
 def fake_mic(levels):
     class Mic:
+        active = False
         def __init__(self, callback, **kwargs):
             for v in levels:
                 callback(array.array("h", [v, -v] * 800).tobytes())
@@ -88,12 +89,21 @@ voice.sd.RawInputStream = fake_mic([20] * 90)
 assert voice.record(lambda: False) is None
 voice.sd.RawInputStream = fake_mic([20] * 20)
 assert len(voice.record(lambda: False, hold=True, max_seconds=1)) == 32000  # push-to-talk keeps quiet audio too; Gemini sorts it out
-voice.sd.RawInputStream = fake_mic([20] * 5)
+def failing_mic(*opens):  # what the mic sends each time it is opened, then silence; after the last one nothing at all
+    opens = [list(o) for o in opens]
+    return lambda **kwargs: fake_mic(opens.pop(0) if opens else [])(**kwargs)
+voice.sd.RawInputStream = failing_mic([20] * 5)
 try:
-    voice.record(lambda: False)  # the mic stopped sending (unplugged): a clear error, so hands-free reopens it
+    voice.record(lambda: False)  # the mic is gone (unplugged): a clear error, so hands-free waits and tries again
     raise AssertionError("expected an error")
 except RuntimeError as e:
     assert "device" in str(e)
+# the mic stops sending in the middle of a sentence (the user's headset, six times on 14 and 16 Dec): opened again at once, and the words
+# from before it are kept; also when it is gone for good
+voice.sd.RawInputStream = failing_mic([0] * 3 + [3000] * 5, [3000] * 5 + [20] * 12)
+assert len(voice.record(lambda: False)) == 22 * 3200
+voice.sd.RawInputStream = failing_mic([0] * 3 + [3000] * 5)
+assert len(voice.record(lambda: False)) == 8 * 3200
 
 # echo cancellation (Feature 01): JARVIS's voice on the speaker's clock, taken out of the mic; the mic untouched while JARVIS is quiet
 from jarvis import echo
@@ -557,8 +567,11 @@ def listen(*fakes):
     ears = voice.Ears(words.append)
     ears.feed(b"ab")
     ears.feed(b"cd")
-    return ears.finish()
-real_wait, sent, words = (voice.FINAL_WAIT, voice.SETTLED), [], []
+    try:
+        return ears.finish()
+    finally:
+        wholes.append(ears.whole)
+real_wait, sent, words, wholes = (voice.FINAL_WAIT, voice.SETTLED), [], [], []
 HI, TIME = ("interim", "मेरे कंप्यूटर"), ("final", "Mere computer mein kya time hai?")
 voice.FINAL_WAIT, voice.SETTLED = 5, 0.1
 assert listen(fake_ear(down=True), fake_ear([HI], [TIME])) == TIME[1] and sent == [b"ab", b"cd"] and words == [HI[1]]
@@ -567,8 +580,12 @@ start = time.time()
 assert listen(fake_ear([HI, TIME])) == TIME[1] and time.time() - start < 2  # finished before the end (a pause): no long wait
 assert listen(fake_ear([TIME, ("interim", "aur")], [("final", "aur date?")])) == TIME[1] + " aur date?"  # unfinished words get their final
 voice.FINAL_WAIT = 0.3
-assert listen(fake_ear()) == ""  # noise: no text, nothing made up
-assert listen(fake_ear([HI])) == HI[1]  # no final in time: the words heard so far still count
+assert listen(fake_ear()) == "" and all(wholes)  # noise: no text, nothing made up
+assert listen(fake_ear([HI])) == HI[1] and not wholes[-1]  # no final in time: the words heard so far still count, but it is known that they may be half
+assert listen(fake_ear([TIME, ("interim", "aur")])) == TIME[1] + " aur" and not wholes[-1]
+voice_keys(fake_ear([], [TIME]))  # a whole recording at once, with a second of silence behind it
+sent[:] = []
+assert voice.hear(b"abcd") == TIME[1] and sent == [b"abcd" + bytes(32000)]
 try:
     listen(fake_ear(down=True))
     raise AssertionError("expected no key to listen")
@@ -581,7 +598,7 @@ voice.sd.RawOutputStream, voice._live, core.KEYS = real_speaker, real_live, real
 import main
 from jarvis import bar, presence
 api = main.Api.__new__(main.Api)  # just the speaking part, without the window, mic or Gemini
-PLAIN = {"_task": "", "_hushed": -1, "_spoke": 0.0, "_unprivate": False, "_length": 0.0}
+PLAIN = {"_task": "", "_hushed": -1, "_spoke": 0.0, "_unprivate": False, "_length": 0.0, "_called": -1}
 api.__dict__.update(PLAIN)
 api._lines, api._turn, api._working, api._inbox, api._quiet = queue.Queue(), 2, 2, queue.Queue(), threading.Event()
 spoken_lines, real_say = [], voice.say
@@ -629,7 +646,8 @@ def hands_free(*heard, mic="HP"):
         api._handsfree()
     finally:
         echo.device = real_device
-api._record, api._read, api.send = fake_hear, lambda text, level: (text, level), lambda text, kind="user": sent.append(text)
+api._theirs = lambda pcm: ""  # the fake recordings are no sound; its own test comes below
+api._record, api._read, api.send = fake_hear, lambda text, level, sure=True: (text, level, sure), lambda text, kind="user": sent.append(text if kind == "user" else (text, kind))
 api._edge, api._mic, api._voices, api._muted, api._ptt, api._holder, api._lock = False, None, main.deque(maxlen=10), False, (False, 0), 0, threading.Lock()
 api._agent = SimpleNamespace(note=lambda text: busy[0] and not noted_texts.append(text))
 hands_free(("desktop pe kya hai", 56), ("", 0), ("theek hai", 55))
@@ -639,6 +657,7 @@ hands_free(("aur downloads bhi", 54), ("ruko", 50))
 assert noted_texts == ["aur downloads bhi"] and sent == ["ruko"]
 busy[0] = False
 # another program is in a call: only the choice "pause" closes the mic of hands-free, and only for as long as the call lasts
+assert core.settings["bar_call"] == "pause"  # by default: what is dictated to another app is no order (16 Dec)
 saved_call, api._bar.call = core.settings["bar_call"], "zoom.exe"
 for choice, closed in (("hide", False), ("pause", True), ("show", False)):
     core.settings["bar_call"] = choice
@@ -701,6 +720,7 @@ ender = main.Api.__new__(main.Api)
 ender.__dict__.update(PLAIN)
 ender._lines, ender._turn, ender._working, ender._inbox, ender._quiet, ender._drop = queue.Queue(), 5, 5, queue.Queue(), threading.Event(), threading.Event()
 ender._held, ender._line, ender._unheard, ender._task = threading.Event(), "Dekh raha hoon.", "", "report likho"
+ender._bar = SimpleNamespace(call="")
 ender._agent = SimpleNamespace(busy=lambda: True)
 ended_jobs, real_worker_cancel, real_recent = [], main.worker.cancel, main.worker.recent
 main.worker.cancel, main.worker.recent = ended_jobs.append, lambda: [{"id": "w1", "goal": "site banao", "status": "running"}, {"id": "w2", "goal": "purana", "status": "done"}]
@@ -731,7 +751,7 @@ order, api._held = [], threading.Event()
 def slow_read(text, level):
     time.sleep(0.2)
     order.append(("read", text, api._held.is_set()))
-    return text, level
+    return text, level, True
 def quick_record(stopped, wait):
     order.append(("record", wait))
     if wait == 2:
@@ -760,6 +780,71 @@ for text, kept, answer in (("haan", [], True), ("acha chhodo, gaana chalao", ["a
     assert sent == kept and core.asking() == (answer is None), (sent, text)
     core.settle(False), ask.join(2)
 assert said == [True, False]
+# the same while the task that asks runs: other words end the question and are the new message, they don't wait behind it as a note; a nod, or
+# words that were heard badly, leave it open, and a badly heard "haan" is no yes
+busy[0] = True
+for heard, went, open_still in ((("sirf doosri wali", 60), ["sirf doosri wali"], True), (("acha", 60), [], True), (("haan", 60, False), [], True), (("haan", 60), [], False),
+                                (("nahi", 60, False), [], False)):
+    ask = threading.Thread(target=lambda: said.append(real_confirm("Save karun?", voice=True)))
+    ask.start()
+    while not core.asking():
+        time.sleep(0.01)
+    hands_free(heard)
+    assert sent == went and core.asking() is open_still, (heard, sent, core.asking())  # send() itself is a stub here: it is what closes the question
+    core.settle(False), ask.join(2)
+busy[0] = False
+# heard badly: a new message says so; words that join a task carry it along
+hands_free(("ek script likho", 60, False))
+assert sent == [("ek script likho", "unclear")]
+busy[0] = True
+hands_free(("aur woh bhi", 60, False))
+assert noted_texts == ["aur woh bhi" + tools.UNCLEAR] and not sent
+# what may be the password, heard badly, goes neither into the box nor to the task or the chat
+box = threading.Thread(target=lambda: said.append(core.password("Example login", "example.com")))
+box.start()
+while not core.password_open():
+    time.sleep(0.01)
+hands_free(("Lark 4471", 60, False))
+assert core.password_open() and not sent and not noted_texts
+core.give(core.password_open(), ""), box.join(2)
+assert said.pop() == ("", False)
+busy[0] = False
+# nothing is done on words that were heard badly before the user has said yes, once for the whole message; looking needs none. The question is read
+# out with the words in it, but never with a password
+asked_for, deeds, stub_confirm = [], [], core.confirm
+@tools.tool
+def write_file(file: str, content: str) -> str:
+    deeds.append(file)
+    return "Wrote it"
+@tools.tool
+def list_folder(folder: str) -> str:
+    return "3 items"
+for words, unclear, yes, questions, done in (("ek script likho", False, False, 0, 2), ("ek script likho", True, True, 1, 2), ("ek script likho", True, False, 1, 0),
+                                             ("ek script likho" + tools.UNCLEAR, False, False, 1, 0)):
+    asked_for[:], deeds[:] = [], []
+    core.confirm = lambda command, voice=False: asked_for.append((command, voice)) or yes
+    tools.hear(words, unclear=unclear)
+    assert list_folder(folder="x") == "3 items" and not asked_for
+    results = [write_file(file=f, content="x") for f in ("a", "b")]
+    assert len(asked_for) == questions and len(deeds) == done and results == ["Wrote it" if done else tools.MISHEARD] * 2, (words, unclear, yes, asked_for, deeds)
+    assert not asked_for or "kaha: ek script likho? Haan" in asked_for[0][1] and "heard badly" not in asked_for[0][0]
+tools.hear("mera wifi password Lark4471 hai usko likho", unclear=True)
+asked_for[:] = []
+assert write_file(file="a", content="x") == tools.MISHEARD and "Lark4471" not in "".join(asked_for[0]), asked_for
+for name, args, free in (("computer", {"action": "look"}, True), ("computer", {"action": "click", "target": "5"}, False), ("run_command", {"command": "Get-Date"}, True),
+                         ("run_command", {"command": "Remove-Item x"}, False), ("run_command", {}, False), ("volume", {}, True), ("volume", {"to": "50"}, False),
+                         ("worker", {"action": "status"}, True), ("worker", {"action": "start", "task": "x"}, False), ("memory", {"action": "recall"}, True),
+                         ("memory", {"action": "add"}, False), ("youtube", {"action": "play"}, False), ("open_chrome", {}, False), ("say", {"message": "x"}, True)):
+    assert tools.meant(name, args) is free, (name, args)  # the question was answered with no: what only looks goes on, nothing else
+tools.hear("")
+assert tools.meant("write_file", {})
+core.confirm = stub_confirm
+# two listeners, one speech: compared by sound, over the scripts; a bare time code is what the model writes for silence, "8:30" is an answer
+for one, two, same in (("میں نے ایک رپورٹ لکھنی ہے", "maine ek report likhni hai kal tak", True), ("मुझे रिपोर्ट भेज दो", "mujhe report bhej do abhi", True),
+                       ("میں نے ایک رپورٹ لکھنی ہے", "kya mausam hai aaj lahore mein", False), ("", "kuch", False), ("kuch", "", False)):
+    assert voice.agree(one, two) is same, (one, two)
+for wrote, text in (("00:00", ""), ("00:00: 00:03", ""), ("0:00", ""), ("[Music]", ""), ("8:30", "8:30"), ("10:00", "10:00"), ("00:00 theek hai", "00:00 theek hai")):
+    assert agent.Agent.transcribe(SimpleNamespace(_call=lambda *_: SimpleNamespace(text=wrote)), b"") == text, wrote
 core.speak = real_speak
 # Mute: the mic isn't opened at all until Unmute; the recording that runs when it is pressed ends; hands-free switched on again listens
 seen_open = []
@@ -823,15 +908,15 @@ hotkey.held = real_held
 talker = main.Api.__new__(main.Api)
 talker.__dict__.update(PLAIN)
 talker._ptt, talker._turn, talker._muted, talker._key_t, talker._key_test = (False, 0), 0, False, 0, None
-talker._mic, talker._voices, talker._known = None, main.deque(maxlen=10), {}
+talker._mic, talker._voices, talker._known, talker._bar = None, main.deque(maxlen=10), {}, SimpleNamespace(call="")
 takes, gone = [], []
 def held_hear(stopped, hold=False):
     takes.append("on")
     while not stopped():
         time.sleep(0.01)
     takes.append("off")
-    return "key se kaha", 60
-talker._hear, talker.send, saved_hf = held_hear, gone.append, core.settings["handsfree"]
+    return "key se kaha", 60, True
+talker._hear, talker.send, saved_hf = held_hear, lambda text, kind: gone.append(text), core.settings["handsfree"]
 core.settings["handsfree"] = False
 talker._key_down(), time.sleep(0.05)
 threading.Thread(target=talker.ptt, args=(True, int(time.time() * 1000) + 5)).start()  # Space too, while the key is held
@@ -855,7 +940,10 @@ assert len(takes) == 6  # hands-free hears it anyway
 talker._muted = True
 talker._key_down(), time.sleep(0.05), talker._key_up(), time.sleep(0.05)
 assert len(takes) == 8 and len(gone) == 4
-talker._hear, talker._ptt = (lambda stopped, hold=False: ("", 0)), (False, 0)  # ended by itself with the key down: the next press counts
+talker._muted, talker._bar.call = False, "zoom.exe"  # another app has the mic, so hands-free doesn't listen: the key still does
+talker._key_down(), time.sleep(0.05), talker._key_up(), time.sleep(0.05)
+assert len(takes) == 10 and len(gone) == 5
+talker._hear, talker._ptt = (lambda stopped, hold=False: ("", 0, True)), (False, 0)  # ended by itself with the key down: the next press counts
 talker._key_down(), time.sleep(0.05)
 assert talker._ptt[0] is False
 # the Settings: saved only when Windows gave the key; a refusal keeps the old one; Clear, and on again = the default
@@ -951,6 +1039,12 @@ check = ("import ctypes, sys, tkinter; sys.path.insert(0, 'jarvis'); from bar im
          "root.withdraw(); root.update(); print(bool(ctypes.windll.user32.GetActiveWindow()))")
 assert [subprocess.run([sys.executable, "-c", check, way], capture_output=True, text=True, cwd=Path(__file__).parent, creationflags=0x8000000).stdout.strip()
         for way in ("off", "on")] == ["True", "False"]
+# and both helper windows end cleanly when JARVIS closes (their pipe ends): they crashed every time, the hook outlived Python (16 Dec)
+helpers = [subprocess.Popen([sys.executable, str(Path(__file__).parent / "jarvis" / name)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, creationflags=0x8000000)
+           for name in ("bar.py", "overlay.py")]
+for helper in helpers:
+    helper.stdin.close()
+assert [helper.wait(20) for helper in helpers] == [0, 0]
 # a call = a program that uses the mic now: not one that stopped, not one from before the last boot (it crashed), not JARVIS itself
 class FakeKey(dict):
     __enter__, __exit__ = lambda self: self, lambda self, *_: None
@@ -958,13 +1052,52 @@ ticks = lambda ago: int((time.time() - ago + 11_644_473_600) * 1e7)
 mic_users = lambda **apps: FakeKey({"NonPackaged": FakeKey(apps)})
 fake_reg = SimpleNamespace(HKEY_CURRENT_USER=None, QueryInfoKey=lambda key: (sum(isinstance(v, dict) for v in key.values()),), EnumKey=lambda key, i: list(key)[i],
                            OpenKey=lambda key, name: key[name] if key is not None else tree, QueryValueEx=lambda key, name: (key[name], 11))
-real_reg, presence.winreg = presence.winreg, fake_reg
+real_reg, presence.winreg, real_runs, presence._runs = presence.winreg, fake_reg, presence._runs, lambda name, when: "crashed" not in name
 use = lambda start, stop: FakeKey(LastUsedTimeStart=start, LastUsedTimeStop=stop)
 for tree, expected in ((mic_users(**{"C:#Apps#zoom.exe": use(ticks(60), 0)}), "zoom.exe"), (mic_users(**{"C:#Apps#zoom.exe": use(ticks(60), ticks(5))}), ""),
                        (mic_users(**{"C:#Apps#zoom.exe": use(ticks(400 * 86400), 0)}), ""), (mic_users(**{"C:#Python#python.exe": use(ticks(60), 0)}), ""),
+                       (mic_users(**{"C:#Apps#crashed.exe": use(ticks(60), 0)}), ""),
                        (FakeKey({"Microsoft.SkypeApp_kzf8": use(ticks(9), 0)}), "Microsoft.SkypeApp"), (FakeKey(), "")):
     assert presence.in_call() == expected, (tree, presence.in_call())
-presence.winreg = real_reg
+# a recording that has just ended belongs to the app that had the mic while it was spoken; what was said before that app opened the mic is JARVIS's
+said_5s, real_seconds, vad.seconds = b"\x10\x27" * 80000, vad.seconds, lambda pcm: len(pcm) / 32000
+for tree, whose in ((mic_users(**{"C:#Apps#ide.exe": use(ticks(30), 0)}), "ide.exe"), (mic_users(**{"C:#Apps#ide.exe": use(ticks(4.9), 0)}), "ide.exe"),
+                    (mic_users(**{"C:#Apps#ide.exe": use(ticks(2), 0)}), ""), (mic_users(**{"C:#Apps#ide.exe": use(ticks(30), ticks(1))}), "ide.exe"),
+                    (mic_users(**{"C:#Apps#ide.exe": use(ticks(30), ticks(8))}), ""), (FakeKey(), "")):
+    assert main.Api._theirs(api, said_5s) == whose, (tree, whose)
+    core.settings["bar_call"] = "hide"
+    assert main.Api._theirs(api, said_5s) == ""
+    core.settings["bar_call"] = "pause"
+vad.seconds, presence.winreg, presence._runs = real_seconds, real_reg, real_runs
+presence._runs.cache_clear()
+assert presence._runs(sys.executable.replace("\\", "#"), 0) or presence._runs(sys._base_executable.replace("\\", "#"), 0)
+assert not presence._runs("C:#no#such.exe", 0) and not presence._runs("No.Such_abc123", 0)
+# such a recording is dropped, and the one after it counts
+api._theirs, dropped_ears = lambda pcm: "ide.exe" if pcm == "likhwana" else "", []
+hands_free(("likhwana", SimpleNamespace(feed=dropped_ears.append)), ("JARVIS ke liye", 60))
+assert sent == ["JARVIS ke liye"] and dropped_ears == [None]
+# and JARVIS's own voice waits until the mic is free; the answer to what the user typed meanwhile, or said with the key, doesn't wait
+waited, real_say, voice.say = [], voice.say, lambda text, *_: waited.append(text) or "m"
+api._hushed, api._bar.call = -1, "ide.exe"
+typed = []
+api._turn, api._called = 9, -1
+api._lines.put((9, "Worker ka kaam ho gaya.", True))
+time.sleep(0.5)
+assert not waited
+api._bar.call = ""
+until = time.time() + 3
+while not waited and time.time() < until:
+    time.sleep(0.02)
+assert waited == ["Worker ka kaam ho gaya."]
+api._bar.call = "ide.exe"
+main.Api.send(api, "type ki hui baat")
+assert api._called == api._turn == api._inbox.get_nowait()[0]
+api._lines.put((api._turn, "Jawab.", True))
+until = time.time() + 3
+while len(waited) < 2 and time.time() < until:
+    time.sleep(0.02)
+assert waited[1:] == ["Jawab."]
+voice.say, api._bar.call, api._called = real_say, "", -1
 assert presence.idle() >= 0 and presence.presenting() in (True, False) and "\\" not in presence.front()
 # echo: while the page plays the Edge voice (echo cancellation has no copy of it), hands-free takes only a stop word
 api._edge = True
@@ -978,19 +1111,44 @@ del api.send, api._record, api._read
 # speech Silero finds at the user's own loudness, whose live transcript came back empty (seen 15 Dec): the recording is transcribed once more
 class DeafEars:
     def __init__(self, show): pass
+    whole, text = True, ""
     def feed(self, pcm): pass
-    def finish(self): return ""
+    def finish(self): return DeafEars.text
 real_hear = (voice.record, voice.Ears, vad.seconds, main.HEARD, echo.device)
 voice.record = lambda stopped, **kw: kw["speech"](b"") or b"\x10\x27" * 16000  # 1 s at 80 dB
 voice.Ears, main.HEARD, echo.device = DeafEars, Path(tempfile.mkdtemp()), lambda kind: "HP"
 retried, spoken = [], [1.1]
 vad.seconds = lambda pcm: spoken[0]
 api._agent, api._mic, api._voices = SimpleNamespace(transcribe=lambda audio: retried.append(audio[:4]) or "type kar lo"), "HP", main.deque([80] * 3, maxlen=10)
-assert main.Api._hear(api, lambda: True)[0] == "type kar lo" and retried == [b"RIFF"]
+assert main.Api._hear(api, lambda: True)[::2] == ("type kar lo", False) and retried == [b"RIFF"]  # only one of two listeners heard it: in doubt
 spoken[0] = 0.2  # noise: Silero found next to no speech, so nothing is invented from it
 assert main.Api._hear(api, lambda: True)[0] == "" and len(retried) == 1
 spoken[0], api._voices = 1.1, main.deque([110] * 3, maxlen=10)  # a far voice, 30 dB under the user's usual
 assert main.Api._hear(api, lambda: True)[0] == "" and len(retried) == 1
+# so is a text that Google never finished (16 Dec: half a sentence, and a background job wrote files for it), and one thin for the speech in it. When both
+# listeners agree the second one's whole sentence is sure; when not, or when the second fails or takes too long, the words are in doubt
+api._voices, second = main.deque([80] * 3, maxlen=10), {"text": "", "wait": 0}
+def listen_again(audio):
+    time.sleep(second["wait"])
+    if second["text"] is None:
+        raise RuntimeError("busy")
+    return second["text"]
+api._agent.transcribe, real_voice_hear, voice.hear = listen_again, voice.hear, lambda pcm: "میں نے ایک رپورٹ لکھنی ہے"
+for live, whole, voiced, seconds, again, heard in (
+        ("میں نے ایک رپورٹ", False, 1, 1, "maine ek report likhni hai kal tak", ("maine ek report likhni hai kal tak", True)),  # two scripts, one speech
+        ("میں نے ایک رپورٹ", False, 1, 1, "kya mausam hai aaj lahore mein", ("میں نے ایک رپورٹ لکھنی ہے", False)),
+        ("میں نے ایک رپورٹ", False, 1, 1, None, ("میں نے ایک رپورٹ لکھنی ہے", False)),  # the live ears bring the rest of it, but nobody confirms it
+        ("theek hai", True, 4, 5, "theek hai lekin pehle report bhejo", ("theek hai lekin pehle report bhejo", True)),
+        ("theek hai", True, 4, 5, "theek hai", ("theek hai", False)),  # both hear two words in four seconds of speech: a muffled voice
+        ("theek hai", True, 0.9, 5, "kuch aur", ("theek hai", True)),  # few words, but little speech too: no second listening
+        ("aaj ka kaam khatam karke report bhej do", True, 4, 5, "kuch aur", ("aaj ka kaam khatam karke report bhej do", True))):
+    DeafEars.text, DeafEars.whole, spoken[0], second["text"] = live, whole, voiced, again
+    voice.record = lambda stopped, **kw: kw["speech"](b"") or b"\x10\x27" * 16000 * seconds
+    assert main.Api._hear(api, lambda: True)[::2] == heard, (live, again, main.Api._hear(api, lambda: True))
+real_again, main.AGAIN, second["wait"], second["text"], DeafEars.text, DeafEars.whole = main.AGAIN, 0.2, 0.6, "bohat der se", "adhoori baat", False
+voice.hear = lambda pcm: time.sleep(0.6) or "bohat der se"
+assert main.Api._hear(api, lambda: True)[::2] == ("adhoori baat", False)
+main.AGAIN, voice.hear, DeafEars.text, DeafEars.whole = real_again, real_voice_hear, "", True
 # two tenths of a second as loud as the user's own words hold JARVIS's voice, while they are still speaking; a quieter voice doesn't, nor a bang
 quiet_s, near_s = b"\x40\0" * 1600, b"\x10\x27" * 1600  # 0.1 s at 36 and 80 dB
 for pieces, holds in (([quiet_s * 5, near_s, near_s], True), ([quiet_s * 20], False), ([near_s] + [quiet_s] * 9 + [near_s], False)):
@@ -1729,9 +1887,72 @@ del desk["acts"][2:]
 many = [uia.Control(uia.BROWSER_TAB, "Chats", "", (0, 0, 9, 9), "selected"), uia.Control(uia.BROWSER_TAB, "News", "", (0, 0, 9, 9))] + [
     uia.Control(k, f"{k} {i}", "", (0, i, 9, i + 9)) for i in range(60) for k in ("image", "group", "item")] + [
     uia.Control("button", "Attach", "", (0, 900, 9, 909)), uia.Control("field", "Message", "", (20, 900, 99, 909))]
-shown = tools._listing(dict(enumerate(many, 1)))
+shown = tools._listing(dict(enumerate(many, 1)))[0][1]
 assert shown[0].endswith("Chats (showing) | News") and shown[-3:-1] == ['[183] button "Attach"', '[184] field "Message"'] and shown[-1].startswith("(62 more")
 assert len(shown) == tools.SHOWN + 2 and '"image' not in "".join(shown) and '[180] group "group 59"' not in shown and any('"group 59"' in s for s in shown)
+# a window with two chats side by side (16 Dec: six messages for the right one went to the left one). First the box that suggests things as well:
+# it calls itself a dropdown, so it wasn't known as a place to write; it takes text, which a real dropdown doesn't
+def element(kind, **props):
+    props = {getattr(uia, n): v for n, v in props.items()}
+    return SimpleNamespace(CachedBoundingRectangle=SimpleNamespace(left=0, top=0, right=9, bottom=9), CachedControlType=kind, CachedName="Write here",
+                           CachedIsEnabled=True, CachedIsOffscreen=False, GetCachedPropertyValue=props.get)
+
+
+assert uia._facts(element(uia.DROPDOWN, HAS_TEXT=True, READ_ONLY=False, CAN_EXPAND=True, EXPAND=0))[::4] == (50004, "")
+assert uia._facts(element(uia.DROPDOWN, HAS_TEXT=False, CAN_EXPAND=True, EXPAND=0))[::4] == (uia.DROPDOWN, "collapsed")
+assert uia._facts(element(uia.DROPDOWN, HAS_TEXT=True, READ_ONLY=True))[0] == uia.DROPDOWN
+# then the parts of the window, from where its panels are: by side, by width and by the name the app gives them; the menu on top is in none
+panels = [((0, 0, 1900, 1040), "demo"), ((35, 40, 1390, 1000), ""), ((35, 70, 1390, 1005), "a chat's title that names Orion"), ((35, 110, 1390, 1005), "Lyra session"),
+          ((1390, 40, 1890, 1000), ""), ((1390, 80, 1890, 1000), "Agent"), ((60, 800, 900, 990), "a small one")]
+left_box, right_box = uia.Control("field", "Message input", "", (60, 910, 1360, 950)), uia.Control("field", "Message input", "", (1410, 900, 1880, 940))
+two = [uia.Control("menu item", "File", "", (0, 5, 40, 25)), uia.Control("button", "Add context", "", (60, 955, 90, 985)), left_box,
+       uia.Control("button", "Effort: high", "", (100, 955, 200, 985)), right_box, uia.Control("button", "Add context", "", (1410, 945, 1440, 975)),
+       uia.Control("button", "Model: Orion 4", "", (1450, 945, 1600, 975)), uia.Control("field", "Search chats", "", (1410, 90, 1880, 120))]
+greeting = uia.Control("text", "Orion answers late", "", (60, 300, 900, 330))
+uia._parted((0, 0, 1900, 1040), panels, [*two, greeting])
+left_part, right_part = 'left, wide part "Lyra session"', 'right, narrow part "Agent"'
+assert [c.part for c in two] == ["", *[left_part] * 3, *[right_part] * 4] and greeting.part == left_part
+three = [uia.Control("text", "x", "", (x, 500, x + 10, 510)) for x in (50, 400, 900)]
+uia._parted((0, 0, 1000, 1000), [((0, 0, 300, 1000), "Files"), ((300, 0, 700, 1000), ""), ((700, 0, 1000, 1000), "Chat")], three)
+assert [c.part for c in three] == ['left part "Files"', "middle part", 'right part "Chat"']
+one = uia.Control("text", "x", "", (50, 500, 60, 510))
+uia._parted((0, 0, 1000, 1000), [((0, 0, 1000, 1000), "Page"), ((0, 0, 1000, 300), "Banner")], [one]), uia._parted((-32000, -32000, -31840, -31972), panels, [one])
+assert one.part == ""  # a window with one part, and one that is minimized: told as before
+# the list is divided by them, and tells the places to write apart by what stands next to each and nowhere else
+before, read_before, real_focus, at = desk["acts"], desk["reads"], uia.focus, {"box": left_box, "held": ""}
+desk["acts"], desk["reads"] = two, [greeting]
+uia.focus = lambda hwnd: (at["box"], at["held"])
+told = tools.computer(action="look")
+assert f'[1] menu item "File"\n— In the {left_part}: —\n[2] button "Add context"' in told and "\nText there: Orion answers late\n— In the " + right_part in told, told
+assert f'The keyboard is in: field "Message input" in the {left_part}' in told
+assert told.endswith(f'different things: {left_part}: [3] field "Message input"; next to it: button "Effort: high" || {right_part}: [5] field "Message input"; '
+                     'next to it: button "Model: Orion 4"'), told
+
+
+def lands(x, y, button="left", times=1):  # a click puts the keyboard into the box that is there
+    at["box"] = next((c for c in two if c.kind == "field" and c.rect[0] <= x * 1000 <= c.rect[2] and c.rect[1] <= y * 1000 <= c.rect[3]), at["box"])
+
+
+def sends(combo):
+    if combo == "enter":
+        desk["reads"] = desk["reads"] + [uia.Control("text", at["held"], "", (at["box"].rect[0], 700, at["box"].rect[2], 730), part=at["box"].part)]
+        at["held"] = ""
+
+
+with patch.object(screen, "type_text", lambda t: at.update(held=at["held"] + t)), patch.object(screen, "press", sends):
+    with patch.object(screen, "click", lambda *a, **k: None):  # the click didn't reach it: the keyboard is still in the other chat, so nothing is typed there
+        told = tools.computer(action="type", target="5", text="kahan ho", enter=True)
+        assert told.startswith(f'Error: nothing was typed: the keyboard is in field "Message input" in the {left_part}, not in the {right_part}') and not at["held"], told
+    with patch.object(screen, "click", lands):
+        for n, part in (("3", left_part), ("5", right_part)):  # the same words to the one, then to the other: both go, and each result says where
+            told = tools.computer(action="type", target=n, text="kahan ho", enter=True)
+            assert told.startswith(f'Typed 8 characters into field "Message input" in the {part}, pressed Enter, and the field has let go'), told
+            assert f"new text in the {part}: kahan ho." in told and f"shows in the window: kahan ho (in the {part}). So it has gone out" in told, told
+        assert "exactly this was sent" in tools.computer(action="type", target="5", text="kahan ho", enter=True)
+same = lambda part, n: [uia.Control("text", "10:45", "", (0, i, 9, i + 9), part=part) for i in range(n)]
+assert len(tools._unseen(same("a", 3), same("a", 2))) == 1 and not tools._unseen(same("new name", 2), same("a", 2)) and not tools._unseen([], same("a", 2))
+uia.focus, desk["acts"], desk["reads"] = real_focus, before, read_before
+tools._sent.clear(), tools.computer(action="look"), hands.clear()
 # a file window: the path replaces what the field held; it took it and closed, or it is still there and says why
 real_dialog, shut, real_calm, calmed = (uia.dialog, uia.gone, uia.enabled), [True], tools._calm, []
 uia.dialog, uia.gone, uia.enabled, tools._calm = lambda h: True, lambda h: shut[0], lambda h: True, lambda: calmed.append(1)
@@ -1767,6 +1988,30 @@ def opens_late(x, y, button="left", times=1):
 plain_click, screen.click, tools.LATE = screen.click, opens_late, 3
 assert "Window in front: Open (Chrome Beta)" in tools.computer(action="click", target="3")
 screen.click, tools.LATE, desk["front"], desk["acts"] = plain_click, 0, chat, before
+# a lock screen that is gone before the page behind it has come (16 Dec): waited for, so the answer names what came and no look is needed
+desk["acts"] = before + [uia.Control("button", "Unlock", "", (0, 300, 90, 330))]
+tools.computer(action="look")
+
+
+def unlocks(combo):
+    desk["acts"] = before
+    threading.Timer(0.9, lambda: desk.update(acts=before + [uia.Control("field", "Search or start a chat", "", (0, 400, 90, 430))])).start()
+
+
+with patch.object(screen, "press", unlocks):
+    assert 'field "Search or start a chat"' in tools.computer(action="key", text="enter")
+# a page opened to work on (work): its list comes with the opening, once the page can be read; only opened, it stays the user's own
+desk["acts"], desk["page"], core.settings["computer"] = before[:1], False, True
+with patch.object(tools, "_show", lambda *a, **k: threading.Timer(0.6, lambda: desk.update(acts=before, page=True)).start() or "Opened in Chrome Beta: x"):
+    told = tools.open_chrome(url_or_search="example.com", work=True)
+    assert told.startswith("Opened in Chrome Beta: x\nWindow in front:") and '[2] button "Send"' in told and tools.NO_PAGE not in told, told
+    assert tools.open_chrome(url_or_search="example.com") == "Opened in Chrome Beta: x"
+    core.settings["computer"] = False  # the user switched computer use off: nothing of the page is read
+    assert tools.open_chrome(url_or_search="example.com", work=True) == "Opened in Chrome Beta: x"
+with patch.object(tools, "_look", side_effect=LookupError):  # a window the user keeps from JARVIS
+    assert tools._shown_page() == ""
+time.sleep(0.7)  # the timers above
+core.settings["computer"], desk["acts"], desk["page"] = True, before, True
 tools.computer(action="look")
 hands[:] = []
 # never blind: every action's result says what changed, read back from the window; a number keeps its control, and one that changed since

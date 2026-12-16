@@ -2,12 +2,12 @@ const $ = (s) => document.querySelector(s);
 const api = () => window.pywebview.api;
 const form = () => $("#settings-form").elements;
 const player = new Audio(), sounds = new AudioContext();
-let confirmId = null, passwordId = null, handsfree = false, muted = false, held = false, secretly = false;
+let confirmId = null, passwordId = null, handsfree = false, muted = false, held = false, secretly = false, elsewhere = "";
 
 function status(value) {  // "raha" or "rahi" as the chosen voice is a man's or a woman's
   const r = form().voice.value === "female" ? "rahi" : "raha";
   return { listening: `Sun ${r} hoon…`, thinking: `Kaam kar ${r} hoon…`, speaking: `Bol ${r} hoon…` }[value]
-    || (secretly ? "🔒 Private · " : "") + (!handsfree ? "Ready · Space daba kar bolein" : muted ? `Mute · sun nahi ${r} hoon` : "Hands-free · seedha bolein");
+    || (secretly ? "🔒 Private · " : "") + (!handsfree ? "Ready · Space daba kar bolein" : muted ? `Mute · sun nahi ${r} hoon` : elsewhere ? `${elsewhere} mic use kar rahi hai · JARVIS ruka hua hai` : "Hands-free · seedha bolein");
 }
 
 function chirp(from, to) {  // a short sci-fi blip, made on the spot: no sound files
@@ -77,6 +77,7 @@ window.onJarvis = (e) => ({
   replay: () => { $("#chat").replaceChildren(); e.rows.forEach(([role, text]) => add($("#chat"), `msg ${role}`, text)); subtitle("", ""); },  // a conversation that goes on
   private: () => { secretly = e.on; showPrivate(); },
   mute: () => { muted = e.on; showMute(); },  // pressed on the mini bar
+  elsewhere: () => { elsewhere = e.app; setState(document.body.dataset.state); },  // another app has the mic: JARVIS neither listens nor talks
 })[e.event]();
 
 function done() {
@@ -223,7 +224,8 @@ async function loadAudio() {
   $("#turn-status").textContent = !t.ready ? `⚠️ Smart Turn nahi chala (${t.problem}): 0.9 second khamoshi wala tareeqa chal raha hai`
     : t.on ? "✅ Smart Turn chal raha hai" : "Band: 0.9 second khamoshi wala tareeqa";
   const b = await api().bar_status();
-  $("#bar-status").textContent = !b.on ? "Band" : b.call ? `✅ On · abhi call chal rahi hai (${b.call})` : "✅ On: window minimize karein to nazar aayegi";
+  $("#bar-status").textContent = (!b.on ? "Bar band" : "✅ Bar on: window minimize karein to nazar aayegi")
+    + (b.call ? ` · abhi ${b.call} mic use kar rahi hai${b.quiet ? ": JARVIS chup hai aur nahi sun raha" : ""}` : "");
   $("#bar-reset").disabled = !b.moved;
 }
 $("#bar-reset").onclick = async () => { await api().set("bar_at", null); loadAudio(); };

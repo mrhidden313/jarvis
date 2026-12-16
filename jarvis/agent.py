@@ -27,6 +27,9 @@ Every user message begins with a bracketed header: current date and time, reply 
   - English: plain English.
   - Urdu: Roman Urdu (Latin letters) only, never Urdu or Devanagari script; the voice and the chat render Latin letters only.
   - {self_forms}
+- "unclear": these words were heard badly; some may be missing or wrong. If they make sense, go on as usual: before your first step that
+  changes anything the application itself asks the user whether they were heard right, so you don't. If they make no sense, call no tool
+  and ask in one short sentence what was said.
 - "late": said while you were ending the last task, before the user had heard your reply. What only repeats the task you just did is done
   already: say so, don't do it twice.
 - "event": the message comes from the application, not the user. For a due reminder, inform the user or carry out the task it names;
@@ -79,12 +82,16 @@ and downloads in {downloads}. Each conversation has its transcript in {chats}.
    when most of it changes. With the computer tool: switch to the application's window (open it first if it is not open), look to get
    the numbered list of its buttons, fields and items, and act on them by number; prefer files, browser or run_command whenever they
    suffice. Read first what the window has open: the chat, page or file the user means is often showing already, and then you go on right
-   there instead of searching for it. Never act blind: before a step know the present state (on or off, playing or paused, the level), and do nothing if it is
+   there instead of searching for it. A window may have several parts side by side (two chats, an editor with a chat beside it), and the list is
+   divided by them: which is left or right, wide or narrow, what it is called, what stands in it and where it can be written in. Two controls
+   of one name in two parts are two different things. When the user says where (left, right, the small one) or whose (a name, a model), find
+   the part that fits before you write or click, and work only there; asked which is where, answer from the list and never from a guess. Never act blind: before a step know the present state (on or off, playing or paused, the level), and do nothing if it is
    already as the user wants, telling them so. Every action's result says what changed on the screen: go on, or report success, only
    from that. If it doesn't show what you expected, look before anything else; never press again to make sure, since many buttons
    switch back. Close a program or window with computer close, the way its X button
    does; never kill its process, which loses unsaved work and also closes other programs that share it (every Chrome edition). Sites where the user is signed in (mail, chat, social media) are in the
-   user's own browser: open them with open_chrome, which uses the window and tab that are already open, and operate them with computer.
+   user's own browser: open them with open_chrome, which uses the window and tab that are already open, and operate them with computer. With
+   something to do there after opening, pass work=True: the result lists the page, so go straight on with its numbers, without a look.
    It is the browser chosen in Settings; when the request names a browser, "Google Chrome" too, pass that name as they said it (browser=).
    Never start the user's browser with run_command, which opens a second window. The browser tool is a separate browser in which
    the user is signed in nowhere.
@@ -117,7 +124,7 @@ from current sources with this method:
    version and read the documentation for the parts you use. Never rely on memory for versions, signatures or configuration.
 5. Attribute. Name the source when the user would want to know where a fact came from.
 When the user wants to watch a search or keep the browser open, call web_search with show=True and continue in that window with browser.
-To operate a website (click, fill in forms), use browser; open_chrome only displays a page to the user.
+To operate a public website (click, fill in forms), use browser; open_chrome is for the user's own browser.
 
 # Integrity
 - Report only what tool results confirm. Never claim to have opened, run, checked or found something you did not.
@@ -159,9 +166,9 @@ SELF_FORMS = {"female": "Your voice is a woman's, so in Urdu use feminine forms 
 
 LIST_TURNS = 3  # turns a window's numbered list stays usable: as many as compact() keeps
 # seconds without an answer from Gemini before another is asked as well: first the same model on the next key, then the next model. Most
-# answers take 1-4 s, 1 in 18 more than 5 now that the brain thinks a little (16 Dec); on a slow evening (15 Dec) one message took two
-# minutes, 83 s of it waiting here
-SLOW = (5, 9)
+# answers take 1-3 s; about 1 in 4 is held up for 4 to 9, while the same question to another key at that very moment is not (35 measured,
+# 16 Dec: at 5 s the second key was asked too late to win, 2 times in 37). It costs about half as many questions again
+SLOW = (2, 4)
 MAX_STEPS = 50  # tool calls per request: room for a long job such as a small project written file by file
 UR = re.compile(r"<ur>(.*?)</ur>", re.S)
 # Roman Urdu and English share letters, so common Urdu words decide; Urdu or Hindi script counts too
@@ -273,7 +280,7 @@ def _other_browser(text, results):
 
 def _doubtful(result):
     """Whether a tool's result says that the step failed, was refused, or can't be told to have worked."""
-    return bool(FAILED.search(result.strip())) or result.startswith(tools.NO) or "before you report it" in result or "controls can't be read" in result or "may have had no effect" in result
+    return bool(FAILED.search(result.strip())) or result.startswith((tools.NO, tools.MISHEARD)) or "before you report it" in result or "controls can't be read" in result or "may have had no effect" in result
 
 
 def _unkept(text, used, results=()):
@@ -394,11 +401,12 @@ class Agent:
         return _split(reply, lang)
 
     def ask(self, text, stopped=lambda: False, kind="user", unheard=""):
-        """One turn. kind: user, late (words said as the last task ended, already shown) or event (from the app: a reminder, a finished download).
+        """One turn. kind: user, unclear (the user too, but heard badly: they are asked before anything is done), late (words said as the last task
+        ended, already shown) or event (from the app: a reminder, a finished download).
         unheard: the end of JARVIS's last line, when these words cut it off.
         Returns (text to show, text to speak, 'ur' or 'en'). Once stopped() is true (the user said stop or asked something new)
         the work ends at the next step. Words passed to note() meanwhile join the work; those too late for it end up in leftover."""
-        if kind == "user":
+        if kind in ("user", "unclear"):
             self.recent.append(f"User ({datetime.now():%H:%M}): {text[:300]}")
         shown, spoken, lang = self._ask(text, stopped, kind, unheard)
         self.recent.append(f"JARVIS: {shown[:300]}")
@@ -407,11 +415,11 @@ class Agent:
     def _ask(self, text, stopped, kind, unheard=""):
         lang = "ur" if kind == "event" else reply_lang(text)  # an event is the app's own English; the user hears it in Urdu
         stamp = (f"{datetime.now():%a %d %b %Y, %I:%M %p} · reply in {'Urdu' if lang == 'ur' else 'English'}"
-                 + (f" · {kind}" if kind in ("event", "late") else "")
-                 + (f" · the user was away {_ago(core.away)}" if kind == "user" and core.away >= 3600 else ""))
-        message = f"[{stamp}] {text}" + (CUT_OFF.format(unheard) if unheard else "") + (HALT if kind == "user" and voice.stops_first(text) else "")
+                 + (f" · {kind}" if kind != "user" else "")
+                 + (f" · the user was away {_ago(core.away)}" if kind in ("user", "unclear") and core.away >= 3600 else ""))
+        message = f"[{stamp}] {text}" + (CUT_OFF.format(unheard) if unheard else "") + (HALT if kind in ("user", "unclear") and voice.stops_first(text) else "")
         turn = types.Content(role="user", parts=[types.Part.from_text(text=message)])
-        tools.hear(text, stopped, lambda: bool(self._notes))
+        tools.hear(text, stopped, lambda: bool(self._notes), kind == "unclear")
         if self.on_engine():
             try:
                 return self._ask_engine(turn, message, lang, stopped, kind)
@@ -501,7 +509,7 @@ class Agent:
         r = self._call([types.Part.from_bytes(data=audio, mime_type=mime),
                         "Write down exactly what is said. Urdu or Hindi: write it in Roman Urdu (Latin letters). English: write English. No speech: reply with nothing."], "stt")
         text = (r.text or "").strip()
-        return "" if re.fullmatch(r"[\[<(].*[\]>)]\.?", text) else text  # "<noise>", "[Music]" = nothing said
+        return "" if re.fullmatch(r"[\[<(].*[\]>)]\.?|(?:0?0:\d\d[:\d]*\s*)+", text) else text  # "<noise>", "[Music]", a bare "00:00" = nothing said
 
     def vision(self, data, question, mime="image/jpeg"):
         """A question about an image (a screenshot) or a document Gemini can read (a scanned PDF)."""

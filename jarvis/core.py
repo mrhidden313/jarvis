@@ -60,7 +60,8 @@ if LOG.exists() and LOG.stat().st_size > 2_000_000:
 # memory_model: who reads the new chat for it: cloud = Gemini, local = Ollama; memory_limit: at most so many reviews a day.
 # hotkey, hotkey_on: the push-to-talk key that works in every app (hotkey.py), and whether it is on.
 # bar, bar_top, bar_at, bar_call: the mini bar on the desktop while the window is minimized (bar.py), whether it stays above other windows,
-# the place it was dragged to, and what it does while another program is in a call: hide; pause = hide, and hands-free's mic closed; show.
+# the place it was dragged to, and what happens while another program uses the mic (a call, voice typing): pause = the bar hides, hands-free's mic
+# is closed and JARVIS's voice waits (default since 16 Dec: it had answered what the user dictated to another app); hide = only the bar; show.
 # aware...: what JARVIS says by itself (aware.py), off until the user wants it. pause: a time until which it keeps quiet; from, to: the quiet
 # hours; skip: apps during which it never speaks up; often: minutes between two remarks; limit: remarks a day; brief: one at the start of the
 # day. Three permissions of their own: window = read the text of a window, of the apps named in apps only; cloud = send that text to Gemini;
@@ -77,7 +78,7 @@ settings = ({"voice": "male", "mode": "risky", "handsfree": False, "name": os.en
              "brain": "classic", "worker_backend": "auto", "echo": True,
              "vad": True, "vad_level": "medium", "turn": True, "turn_wait": "normal",
              "memory_review": "idle", "memory_model": "cloud", "memory_limit": "4", "browser": "", "browser_profile": "", "hotkey": "f9", "hotkey_on": True,
-             "bar": True, "bar_top": True, "bar_at": None, "bar_call": "hide", "muted": False,
+             "bar": True, "bar_top": True, "bar_at": None, "bar_call": "pause", "muted": False,
              "aware": False, "aware_pause": 0, "aware_from": "23:00", "aware_to": "07:00", "aware_skip": "", "aware_often": "60", "aware_limit": "4",
              "aware_brief": False, "aware_window": False, "aware_apps": "", "aware_cloud": False, "aware_keep": False,
              "history": True, "history_search": True, "history_recall": True, "history_keep": "0", "private": False,
@@ -246,20 +247,21 @@ def transcript(who, text):
 
 def confirm(command, voice=False):
     """Show the command in the UI and wait for Haan/Nahi. No answer in 2 minutes counts as Nahi.
-    voice: JARVIS asks out loud too, and a spoken or typed "haan" or "nahi" counts as the button does (reply)."""
+    voice: JARVIS asks out loud too (in these words, if they are given), and a spoken or typed "haan" or "nahi" counts as the button does (reply)."""
     key, done = next(_ids), threading.Event()
     _waiting[key] = [done, False, voice]
     emit("confirm", id=key, command=command)
     if voice:
-        speak("Is ke liye aap ki ijazat chahiye, screen par dekhein. Haan ya nahi?")
+        speak(voice if isinstance(voice, str) else "Is ke liye aap ki ijazat chahiye, screen par dekhein. Haan ya nahi?")
     done.wait(120)
     emit("confirmed")  # the card goes away, however it was answered
     return _waiting.pop(key)[1]
 
 
-YES = frozenset("haan han haanji haa ji jee yes yeah ok okay theek thik bilkul zaroor kardo save ہاں جی ٹھیک بالکل ضرور کردو हाँ हां जी ठीक बिल्कुल ज़रूर".split())
+YES = frozenset("haan han haanji haa ji jee yes yeah ok okay theek thik bilkul zaroor kardo save sahi ہاں جی ٹھیک بالکل ضرور کردو صحیح سہی हाँ हां जी ठीक बिल्कुल ज़रूर सही".split())
 NAY = frozenset("nahi nahin nai no mat cancel rehne نہیں نہ مت رہنے नहीं नही मत रहने".split())
-WITH = frozenset("jarvis hai he kar karo do dein de den please plz bhai yaar ہے کر کرو دو دیں है कर करो दो दें".split())  # may stand beside them
+WITH = frozenset("jarvis hai he kar karo do dein de den please plz bhai yaar yehi yahi yeh ye kaha bola maine ne tha ہے کر کرو دو دیں یہی یہ کہا بولا میں نے تھا "
+                 "है कर करो दो दें यही यह ये कहा बोला मैंने ने था".split())  # may stand beside them
 
 
 def password(name, place, again=False):
@@ -303,8 +305,9 @@ def asking():
     return any(w[2] and not w[0].is_set() for w in list(_waiting.values()))
 
 
-def reply(text):
-    """Take a spoken or typed yes or no, and nothing but that, as the answer to the open question. False when it is something else."""
+def reply(text, sure=True):
+    """Take a spoken or typed yes or no, and nothing but that, as the answer to the open question. False when it is something else.
+    sure: False when it was heard badly: a yes is then asked for once more."""
     words = set(re.split(r"[\s.,!?؟۔،।…-]+", text.lower())) - {""}
     if key := password_open():
         no = bool(words & NAY) and not words - NAY - WITH
@@ -314,7 +317,10 @@ def reply(text):
         return False
     if not asking() or not words & (YES | NAY) or words - YES - NAY - WITH:
         return False
-    settle(not words & NAY)
+    if sure or words & NAY:
+        settle(not words & NAY)
+    else:
+        speak("Saaf nahi suna. Dobara kahein: haan ya nahi?")
     return True
 
 

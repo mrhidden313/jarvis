@@ -294,15 +294,16 @@ def _workspaces():
 
 
 def _approve_command(call):
-    from .tools import read_only  # tools imports worker, which imports this module
+    from .tools import meant, read_only  # tools imports worker, which imports this module
     command = command_of(call.args or {})
-    return core.allowed(command or str(call.args), risky=not (command and read_only(command)))
+    return meant("run_command", {"command": command or ">"}) and core.allowed(command or str(call.args), risky=not (command and read_only(command)))
 
 
 def _approve_file(call):
+    from .tools import meant
     path = Path(path_of(call))
     exists = path.is_file()
-    return core.allowed(f"{'Overwrite' if exists else 'Create'} {path}", risky=exists)  # as write_file: changing an existing file asks
+    return meant("write_file", {}) and core.allowed(f"{'Overwrite' if exists else 'Create'} {path}", risky=exists)  # as write_file: changing an existing file asks
 
 
 def _log_call(chunk):

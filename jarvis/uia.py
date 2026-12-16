@@ -32,6 +32,7 @@ READS = {50020: "text", 50026: "group", 50006: "image"}  # shown only when they 
 NAME, KIND, RECT, OFFSCREEN, VALUE, ENABLED, PASSWORD = 30005, 30003, 30001, 30022, 30045, 30010, 30019
 SLIDER, DOCUMENT, CLASS, READ_ONLY, HAS_VALUE, HAS_TEXT = 50015, 50030, 30012, 30046, 30043, 30040
 CAN_TOGGLE, TOGGLE, CAN_EXPAND, EXPAND, CAN_SELECT, SELECTED, HAS_RANGE, RANGE = 30041, 30086, 30028, 30070, 30036, 30079, 30033, 30047
+DROPDOWN, HOLDERS = 50003, (50026, DOCUMENT, 50033, 50008, 50023, 50028)  # what a part of a window is made of: groups, pages, panes, lists, trees, grids
 BROWSERS = ("Chrome_WidgetWin_1", "MozillaWindowClass")  # window classes whose page joins the tree only a while after something asks for it
 _pageless = set()  # such windows that showed no page in all the time given: not waited for at every step
 _local = threading.local()  # one UI Automation object per thread: COM objects belong to the thread that made them
@@ -54,6 +55,7 @@ class Control:
     value: str
     rect: tuple  # left, top, right, bottom in screen pixels
     state: str = ""  # on/off for a switch or a pressed button, expanded/collapsed, selected
+    part: str = ""  # the part of the window it is in, where the window has several side by side: 'right, narrow part "Agent"'
 
     @property
     def center(self):
@@ -62,6 +64,11 @@ class Control:
     def __str__(self):
         return (f'{self.kind} "{self.name}"' + (f' = "{self.value[:80]}"' if self.value and self.value != self.name else "")
                 + (f" ({self.state})" if self.state else ""))
+
+    @property
+    def there(self):
+        """With the part of the window it is in: two parts may each have a control of that name."""
+        return f"{self} in the {self.part}" if self.part else str(self)
 
 
 @dataclass
@@ -400,18 +407,20 @@ def focus(hwnd):
     try:
         e = _automation().GetFocusedElement()
         kind, get, name = e.CurrentControlType, e.GetCurrentPropertyValue, " ".join((e.CurrentName or "").split())[:80]
+        r = e.CurrentBoundingRectangle
+        rect = r.left, r.top, r.right, r.bottom
         if kind == 50004 and (e.CurrentIsPassword or SECRET_FIELD.search(name)):
-            return Control("password field", name, "", (0, 0, 0, 0)), None
+            return Control("password field", name, "", rect), None
         has_value = get(HAS_VALUE)
         if kind in (50003, 50004, DOCUMENT) and not (has_value and get(READ_ONLY)):
             if has_value:
                 text = str(get(VALUE) or "")
             else:
                 text = e.GetCurrentPattern(10014).QueryInterface(_local.uia.IUIAutomationTextPattern).DocumentRange.GetText(TEXT_MAX) if get(HAS_TEXT) else None
-            return Control("field", name, "", (0, 0, 0, 0)), text if text is not None and len(text) < TEXT_MAX else None
+            return Control("field", name, "", rect), text if text is not None and len(text) < TEXT_MAX else None
         if kind == DOCUMENT or _text(user32.GetClassNameW, hwnd) in BROWSERS and kind not in ACTS:
-            return Control("page", name, "", (0, 0, 0, 0)), None
-        return Control(ACTS.get(kind, ""), name, "", (0, 0, 0, 0)), None
+            return Control("page", name, "", rect), None
+        return Control(ACTS.get(kind, ""), name, "", rect), None
     except Exception:  # no focus, or an app that doesn't answer
         return Control("", "", "", (0, 0, 0, 0)), None
 
@@ -493,8 +502,12 @@ def _facts(e):
             value = ""
         else:
             value = " ".join(str(get(VALUE) or "").split())[:20000] or (f"{get(RANGE):g}" if get(HAS_RANGE) else "")
+        # a field that also suggests things (a chat box with its / and @ menus, a search box) calls itself a dropdown; it takes text, and a real one doesn't.
+        # So of two chats in one window only the other's box was known as a place to write, and five messages went to the wrong one (16 Dec)
+        if writes := kind == DROPDOWN and get(HAS_TEXT) and not get(READ_ONLY):
+            kind = 50004
         return ("password field" if secret else kind, " ".join((e.CachedName or "").split())[:80], value, (r.left, r.top, r.right, r.bottom),
-                _state(get), bool(e.CachedIsEnabled), bool(e.CachedIsOffscreen))
+                "" if writes else _state(get), bool(e.CachedIsEnabled), bool(e.CachedIsOffscreen))
     except Exception:
         return None
 
@@ -508,6 +521,40 @@ def _state(get):
     return "selected" if get(CAN_SELECT) and get(SELECTED) else ""
 
 
+def _split(area, boxes, least):
+    """The columns a window is divided into (a sidebar, an editor, a chat beside it), left to right: the largest things in it that are at least half
+    as high as it and stand side by side, each divided further in the same way, and what is left between them."""
+    wide, high, found = area[2] - area[0], area[3] - area[1], []
+    for r in sorted(boxes, key=lambda r: (r[2] - r[0]) * (r[3] - r[1]), reverse=True):
+        if (least <= r[2] - r[0] <= wide * 0.88 and r[3] - r[1] >= high / 2 and r[0] >= area[0] - 4 and r[2] <= area[2] + 4 and r[1] >= area[1] - 4
+                and r[3] <= area[3] + 4 and not any(min(r[2], f[2]) - max(r[0], f[0]) > 8 for f in found)):
+            found.append(r)
+    if not found:
+        return [area]
+    edges, parts = [area[0], *(x for r in sorted(found) for x in (r[0], r[2])), area[2]], []
+    for left, right in zip(edges[::2], edges[1::2]):
+        parts += [(left, area[1], right, area[3])] if right - left >= least else []
+    return sorted(parts + [p for r in found for p in _split(r, boxes, least)])
+
+
+def _parted(window, holders, items):
+    """Tell each control and text which part of the window it is in, when there are several with something in them: left or right, wide or narrow,
+    and the name the app gives that part. Without it a list of two chats looked like one, with two boxes of the same name (16 Dec)."""
+    within = lambda p, c: p[0] <= c.center[0] <= p[2] and p[1] <= c.center[1] <= p[3]
+    parts = [p for p in _split(window, {rect for rect, _ in holders}, max((window[2] - window[0]) * 0.12, 60)) if any(within(p, c) for c in items)]
+    if len(parts) < 2:
+        return
+    widths, sides = [p[2] - p[0] for p in parts], {2: ("left", "right"), 3: ("left", "middle", "right")}.get(len(parts))
+    for i, p in enumerate(parts):
+        inner = [((r[2] - r[0]) * (r[3] - r[1]), -n, name) for n, (r, name) in enumerate(holders) if name and r[0] >= p[0] - 4 and r[2] <= p[2] + 4
+                 and r[2] - r[0] >= widths[i] * 0.8 and r[3] - r[1] >= (p[3] - p[1]) * 0.6 and r[1] >= p[1] - 4]
+        size = "" if max(widths) < min(widths) * 1.5 else ", wide" if widths[i] == max(widths) else ", narrow" if widths[i] == min(widths) else ""
+        words = (sides[i] if sides else f"{i + 1}. (from the left)") + size + " part" + (f' "{min(inner)[2][:60]}"' if inner else "")
+        for c in items:
+            if within(p, c):
+                c.part = words
+
+
 def controls(hwnd, limit=600, wait=4):
     """(what can be acted on, text shown, whether the page could be read) in a window, top to bottom: everything on the screen, without
     repeats. Nothing is left out for the sake of a short list: with 90 at most, a chat's Attach button was what fell off (15 Dec); what
@@ -515,10 +562,10 @@ def controls(hwnd, limit=600, wait=4):
     browser. A browser gives only its own toolbar until the page's tree is there (a Document element): it gets up to `wait` seconds."""
     auto = _automation()
     request = auto.CreateCacheRequest()
-    for prop in (NAME, KIND, RECT, VALUE, ENABLED, PASSWORD, OFFSCREEN, CAN_TOGGLE, TOGGLE, CAN_EXPAND, EXPAND, CAN_SELECT, SELECTED, HAS_RANGE, RANGE):
+    for prop in (NAME, KIND, RECT, VALUE, ENABLED, PASSWORD, OFFSCREEN, READ_ONLY, HAS_TEXT, CAN_TOGGLE, TOGGLE, CAN_EXPAND, EXPAND, CAN_SELECT, SELECTED, HAS_RANGE, RANGE):
         request.AddProperty(prop)
     kinds = None
-    for kind in (*ACTS, *READS):
+    for kind in {*ACTS, *READS, *HOLDERS}:
         c = auto.CreatePropertyCondition(KIND, kind)
         kinds = c if kinds is None else auto.CreateOrCondition(kinds, c)
     condition = auto.CreateAndCondition(auto.CreatePropertyCondition(OFFSCREEN, False), kinds)
@@ -542,13 +589,15 @@ def controls(hwnd, limit=600, wait=4):
         time.sleep(0.4)
     if browser:
         (_pageless.discard if page else _pageless.add)(hwnd)
-    acts, reads, seen = [], [], set()
+    acts, reads, seen, holders = [], [], set(), []
     for kind, name, value, rect, state, enabled, offscreen in elements:
         left, upper, right, lower = rect
+        if kind in HOLDERS and not offscreen:
+            holders.append((rect, name))
         if kind == SLIDER and name and value and right - left < 3:
             reads.append(Control("text", f"{name}: {value[:80]} (a slider, hidden until the mouse is near it)", "", rect))
             continue
-        if kind == DOCUMENT or offscreen or right - left < 3 or lower - upper < 3 or right <= top.left or left >= top.right or lower <= top.top or upper >= top.bottom:
+        if kind in HOLDERS and kind not in READS or offscreen or right - left < 3 or lower - upper < 3 or right <= top.left or left >= top.right or lower <= top.top or upper >= top.bottom:
             continue  # the page itself, no size, or scrolled outside the window
         if kind in READS and not name or (name, rect) in seen or kind not in READS and (not enabled or not (name or value or kind in (50004, "password field"))):
             continue  # a nameless group or text, a repeat, or a control that is greyed out or has nothing to call it by
@@ -571,7 +620,10 @@ def controls(hwnd, limit=600, wait=4):
                 c.kind, (c.name, plays) = BROWSER_TAB, tab_name(c.name)
                 c.value = "plays sound" if plays else ""
     order = lambda c: (round(c.rect[1] / 8), c.rect[0])  # reading order: rows top to bottom, left to right
-    return sorted(_distinct(acts), key=order)[:limit], sorted(reads, key=order)[:limit // 4], bool(page) or not browser
+    acts, reads = sorted(_distinct(acts), key=order)[:limit], sorted(reads, key=order)[:limit // 4]
+    if not dialog(hwnd):
+        _parted((top.left, top.top, top.right, top.bottom), holders, [*acts, *reads])
+    return acts, reads, bool(page) or not browser
 
 
 def _distinct(items):

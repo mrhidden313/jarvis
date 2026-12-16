@@ -1,7 +1,7 @@
 """The mini bar (Feature 07): while JARVIS's window is minimized a small bar stays on the desktop with its state, the last words, the running
 job, mic or mute, Stop and a button back to the window; a question that needs a yes can be answered on it. It is drawn by a process of its own
 (this file run as a program) that never takes the keyboard focus: one JSON line in for what to show, one line out for what was pressed."""
-import ctypes, json, queue, subprocess, sys, threading, time
+import atexit, ctypes, json, queue, subprocess, sys, threading, time
 from ctypes import wintypes
 from pathlib import Path
 
@@ -11,11 +11,13 @@ WIDTH, HEIGHT, QUESTION, LINES = 372, 64, 62, 112  # at 100 % display scale; a q
 def never_active():
     """No window of this thread ever becomes the active one, so none can take the keyboard from the app the user types in: Tk activates
     the first window it makes by itself, whatever its style says. Returns what must be kept for as long as that holds."""
+    user32 = ctypes.WinDLL("user32")
     kind = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, ctypes.c_size_t, ctypes.c_ssize_t)
     refuse = kind(lambda code, window, _: int(code == 5))  # HCBT_ACTIVATE
-    hook = ctypes.WinDLL("user32").SetWindowsHookExW
-    hook.argtypes, hook.restype = [ctypes.c_int, kind, ctypes.c_void_p, wintypes.DWORD], ctypes.c_void_p
-    hook(5, refuse, None, ctypes.windll.kernel32.GetCurrentThreadId())  # WH_CBT
+    user32.SetWindowsHookExW.argtypes, user32.SetWindowsHookExW.restype = [ctypes.c_int, kind, ctypes.c_void_p, wintypes.DWORD], ctypes.c_void_p
+    hook = user32.SetWindowsHookExW(5, refuse, None, ctypes.windll.kernel32.GetCurrentThreadId())  # WH_CBT
+    # taken back before Python ends: Windows would call a function that is gone, and the helper crashed at every close of JARVIS (16 Dec)
+    atexit.register(user32.UnhookWindowsHookEx, ctypes.c_void_p(hook))
     return refuse
 
 

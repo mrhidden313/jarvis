@@ -1,13 +1,13 @@
 """Microphone in and voice out, both the way Stonic AI does it: live ears (gemini-3.5-transcribe-live, with Agent.transcribe as the fallback)
 and an expressive voice (Gemini 3.8 TTS, with Edge TTS as the last resort)."""
-import array, asyncio, difflib, io, json, math, queue, re, threading, time, wave
+import array, asyncio, contextlib, difflib, io, json, math, queue, re, threading, time, wave
 from concurrent.futures import ThreadPoolExecutor
 import edge_tts
 import numpy as np
 import sounddevice as sd
 from google import genai
 from google.genai import types
-from . import core, echo, vad
+from . import core, echo, history, vad
 
 RATE = 16000
 
@@ -155,22 +155,48 @@ def is_stop(text):
     return bool(words) and bool(STOP.match(words[0])) and all(w in STOP_TAIL or STOP.match(w) for w in words[1:])
 
 
+def _mic():
+    """The mic's sound, 0.1 s at a time, each with the moment it came, for as long as it is asked for. A mic that stops sending is opened again
+    at once: the user's headset did so six times on 14 and 16 Dec, for no reason Windows noted, and sent again once reopened. One that stays
+    silent after that is gone: an error."""
+    came = True
+    while came:
+        came, blocks, start = False, queue.Queue(), time.monotonic()
+        with sd.RawInputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=RATE // 10, device=MIC,
+                               callback=lambda data, *_: blocks.put((bytes(data), time.monotonic()))) as stream:
+            try:
+                while True:
+                    yield blocks.get(timeout=1 if came else 2)
+                    came = True
+            except queue.Empty:
+                state = "band"
+                with contextlib.suppress(sd.PortAudioError):  # a dead stream may not even say how it is
+                    state = "chalu" if stream.active else "band"
+                if came:
+                    core.log("mic", f"Mic {time.monotonic() - start:.0f} s chal kar chup ho gaya (Windows ke mutabiq {state}): foran dobara khol raha hoon")
+    raise RuntimeError("mic se awaaz aani band ho gayi (device nikal gaya?)")
+
+
 def record(stopped, hold=False, wait=False, speech=None, over=lambda audio, quiet: quiet >= 0.9, level=300, max_seconds=30):
     """Record 0.1 s blocks until stopped() is true or max_seconds. Without hold it also ends when over(the audio, seconds of silence since
     the last speech) says so, or after 8 s with no speech (30 s when hands-free waits, so a mic plugged in meanwhile is picked up on the next open).
     From the first word on, speech(pcm) gets the audio as it comes, starting with the 0.5 s before that word.
     JARVIS's own voice is taken out of each block (echo.py); Silero tells speech from noise (vad.py), else loudness does.
+    A mic that is gone is an error, unless something was said already: then that is returned, and the next recording tells.
     Returns 16 kHz int16 PCM, or None if nobody spoke."""
     # shortcut: the loudness fallback is a fixed level, measured on the HP DHE-8008U headset (room noise RMS 0-70); tune `level` for another mic
-    blocks, audio, spoke, quiet, n, fed = queue.Queue(), bytearray(), False, 0, 0, 0
+    audio, spoke, quiet, n, fed = bytearray(), False, 0, 0, 0
     detector = vad.Detector() if vad.on() else None
-    with sd.RawInputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=RATE // 10, device=MIC,
-                           callback=lambda data, *_: blocks.put((bytes(data), time.monotonic()))):
+    with contextlib.closing(_mic()) as mic:
         while not stopped() and len(audio) < max_seconds * RATE * 2:
             try:
-                block = echo.clean(*blocks.get(timeout=2))
-            except queue.Empty:
-                raise RuntimeError("mic se awaaz aani band ho gayi (device nikal gaya?)") from None
+                block = next(mic)
+            except (RuntimeError, sd.PortAudioError) as e:
+                if not spoke:
+                    raise
+                core.log("err", f"Mic: {e}; jo suna ja chuka tha woh rakh liya")
+                break
+            block = echo.clean(*block)
             rms = _rms(block)
             loud = detector.speech(block) if detector else rms > level
             core.emit("level", value=round(min(rms / 2500, 1), 2), mic=True)  # the robot glows with the voice it hears
@@ -188,6 +214,13 @@ def record(stopped, hold=False, wait=False, speech=None, over=lambda audio, quie
                 break
     core.emit("level", value=0, mic=True)
     return bytes(audio) if spoke or (hold and len(audio) > RATE) else None
+
+
+def agree(words, others):
+    """Whether two listeners heard the same: half or more of these words stand in the other's too, in order, by their sound, so whatever the
+    script. One speech of 52 s heard by two (16 Dec): 50-100% of every ten words; 300 pairs of different sentences: 44% at most."""
+    a, b = ([s for w in history.words(text) if (s := history.sound(w))] for text in (words, others))
+    return bool(a) and sum(m.size for m in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks()) * 2 >= len(a)
 
 
 def peak(pcm):
@@ -217,9 +250,10 @@ SETTLED = 1.9  # after a pause Google finishes a sentence by itself, before the 
 class Ears:
     """feed() the speech while it is spoken, then finish(): the text is ready ~0.5 s after the last word, not after a whole upload."""
 
-    def __init__(self, heard=lambda words: None):  # heard(the words so far), several times a second while the user speaks
+    def __init__(self, heard=lambda words: None, wait=None):  # heard(the words so far), several times a second while the user speaks
         self._blocks, self._done, self._sent, self.text, self.error = queue.Queue(), threading.Event(), False, "", None
-        self.quiet = 0.9  # seconds of silence the recording ended with
+        self.quiet, self._wait = 0.9, wait or FINAL_WAIT  # seconds of silence the recording ended with
+        self.whole = True  # whether Google finished the text; False: it is as far as it had got, perhaps half of what was said
         threading.Thread(target=self._thread, args=(heard,), daemon=True).start()
 
     def feed(self, pcm):
@@ -286,13 +320,21 @@ class Ears:
             await session.send_realtime_input(audio_stream_end=True)  # "write it down now"
             ended.set()
             end = time.time()
-            while not listening.done() and time.time() < end + FINAL_WAIT and not (finals and not interim and time.time() > end + SETTLED - self.quiet):
+            while not listening.done() and time.time() < end + self._wait and not (finals and not interim and time.time() > end + SETTLED - self.quiet):
                 await asyncio.sleep(0.05)
             if listening.done():
                 listening.result()  # a broken line raises here, and the batch way takes over
         finally:
             listening.cancel()
-        self.text = " ".join(finals + [interim]).strip()  # words still unfinished at the timeout were spoken too
+        self.text, self.whole = " ".join(finals + [interim]).strip(), not interim  # words still unfinished at the timeout were spoken too
+
+
+def hear(pcm):
+    """A whole recording through the live ears at once: 4 s for 7 s of speech (16 Dec), also while the other models are busy."""
+    ears = Ears(wait=8)  # nothing was sent while it was spoken, so the text comes later than usual
+    ears.quiet = 0
+    ears.feed(pcm + bytes(RATE * 2))  # sent at once, a sentence is only finished when a second of silence follows it
+    return ears.finish()
 
 
 def plain(text):

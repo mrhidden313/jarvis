@@ -1,5 +1,5 @@
 """JARVIS v2. Run:  .venv/Scripts/python main.py   (or double-click RUN.bat)"""
-import base64, json, os, queue, re, statistics, threading, time
+import base64, itertools, json, os, queue, re, statistics, threading, time
 from collections import deque
 from pathlib import Path
 import webview
@@ -20,7 +20,15 @@ LEARN = 3  # the first utterances on a mic are always taken: they set what "usua
 # lost words (15 Dec) held 0.48 and 1.1 s of speech, the noise clips under 0.4 s (a far voice is skipped by FAR_DB); without Silero
 # nothing is retried, since Gemini writes out words for noise
 SPOKEN = 0.4
+# a text with fewer words than this for a second of speech (of at least THIN_FROM s) is probably half of it: whole sentences had 3 to 6, muffled
+# ones 0.5 to 0.9 (16 Dec). Listening once more may take AGAIN s when there is a text already: a busy Gemini took 17
+THIN, THIN_FROM, AGAIN = 1.5, 3, 6
 FOLLOW_UP = 15  # seconds after JARVIS's words in which an answer needs no "Jarvis", when the user has set that it is always needed
+
+
+def _app(program):
+    """A program's name for the user: "Antigravity IDE.exe" without the end."""
+    return program.removesuffix(".exe")
 
 
 class Api:
@@ -48,6 +56,7 @@ class Api:
         # the words of the task at hand; the turn whose lines aren't spoken ("chup"); when JARVIS last finished talking; a private talk ends with this reply
         self._task, self._hushed, self._spoke, self._unprivate = "", -1, 0.0, False
         self._length = 0.0  # seconds of the latest recording
+        self._called = -1  # the turn the user began by typing or with the key while another app had the mic: its answer is spoken all the same
         self._window = None  # JARVIS's own window, once it is made
         self._bar = bar.Bar(core.settings, {"mute": self._bar_mute, "stop": self._bar_stop, "open": self._open, "mic": self._bar_mic,
                                             "answer": self._bar_answer, "moved": self._bar_moved})
@@ -76,8 +85,8 @@ class Api:
             core.log("err", f"Global shortcut: {error}")
 
     def send(self, text, kind="user"):
-        """A message from the user."""
-        if self._replied(text):
+        """A message from the user. kind "unclear": heard badly, so it is no yes to a question, and nothing is done on it before one."""
+        if self._replied(text, kind != "unclear"):
             return
         if voice.stops_all(text):
             self._note(text)
@@ -100,6 +109,7 @@ class Api:
             return
         core.settle(False)  # something else was said: that ends the task, and with it the question it asked
         self._turn += 1  # a new message silences what JARVIS was saying and ends its task at the next step
+        self._called = self._turn if self._in_call() else -1
         self._quiet.clear()
         if self._unheard and voice.is_go_on(text):  # "haan, aage bolo" after "ruko": the rest of it, word for word and at once
             self._note(text, "jahan ruka tha wahin se")
@@ -161,10 +171,13 @@ class Api:
         self._turn += 1
         core.emit("state", value="idle")
 
-    def _replied(self, text):
+    def _replied(self, text, sure=True):
         """Whether this was the "haan" or "nahi" to an open question: the task that asked then goes on."""
         secretly = core.password_open()
-        if not core.reply(text):
+        if secretly and not sure:  # it may be the password: neither for the chat nor for the task
+            core.emit("message", role="note", text="🔒 Password saaf samajh nahi aaya: box mein type kar dein.")
+            return True
+        if not core.reply(text, sure):
             return False
         if secretly:
             self._note("(password ka jawab)")
@@ -191,23 +204,24 @@ class Api:
         core.log("mic", f"{by} dabi hai: sun raha hoon")
         core.emit("state", value="listening")
         try:
-            text, level = self._hear(lambda: self._ptt != (True, t), hold=True)
+            text, level, sure = self._hear(lambda: self._ptt != (True, t), hold=True)
             if text:
                 self._learn(level)  # who holds the button is surely the user
         except Exception as e:  # no mic or Gemini out: show it instead of staying on "listening"
             core.log("err", f"Awaz: {e}")
-            text = ""
+            text, sure = "", True
         if self._ptt == (True, t):  # the recording ended first (30 s, or no mic), or the release got lost: the next press counts again
             self._ptt = (False, t)
         if text:
-            self.send(text)
+            self.send(text, "user" if sure else "unclear")
         else:
             core.emit("state", value="idle")
 
     def _key_down(self):
-        """The global key went down, in any app. Hands-free hears anyway; on Mute the held key still lets one thing through."""
+        """The global key went down, in any app. Hands-free hears anyway; on Mute, or while another app has the mic, the held key still lets one
+        thing through."""
         self._key_t = int(time.time() * 1000)
-        if not self._key_test and (self._muted or not core.settings["handsfree"]) and self._claim(True, self._key_t):
+        if not self._key_test and (self._muted or self._in_call() or not core.settings["handsfree"]) and self._claim(True, self._key_t):
             threading.Thread(target=self._talk, args=(self._key_t, f"Global key {hotkey.label(core.settings['hotkey'])}"), daemon=True).start()
 
     def _key_up(self):
@@ -294,26 +308,43 @@ class Api:
                        key=hotkey.label(core.settings["hotkey"]) if core.settings["hotkey_on"] else "")
 
     def _in_call(self):
-        """Whether hands-free's mic is closed for a call (Settings > Aam > Mini bar)."""
-        return bool(self._bar.call) and core.settings["bar"] and core.settings["bar_call"] == "pause"
+        """Whether JARVIS neither listens nor talks because another app uses the mic: a call, voice typing (Settings > Aam > Mini bar)."""
+        return bool(self._bar.call) and core.settings["bar_call"] == "pause"
+
+    def _theirs(self, pcm):
+        """The app a recording that has just ended was really spoken to, or ''. Windows tells the moment that app opened the mic: what was said
+        before it was said to JARVIS and counts."""
+        if core.settings["bar_call"] != "pause":
+            return ""
+        began = time.time() - len(pcm) / 2 / voice.RATE
+        app, opened = presence.mic_user(began)
+        return app if app and (vad.seconds(pcm[:max(0, round((opened - began) * voice.RATE)) * 2]) or 0) < SPOKEN else ""
 
     def _watch(self):
-        """Every 2 s: is another program in a call, the jobs on the bar, and awareness. A feature that is off has nothing looked up for it."""
-        while True:
+        """Every 0.5 s: does another program use the mic; every 2 s the jobs on the bar, and awareness. A feature that is off has nothing looked up
+        for it."""
+        paused = False
+        for n in itertools.count():
             try:
-                call, paused = presence.in_call() if core.settings["bar"] or core.settings["aware"] else "", self._in_call()
+                wanted = core.settings["bar"] or core.settings["aware"] or core.settings["bar_call"] == "pause"
+                call = presence.in_call() if wanted else ""
                 if call != self._bar.call:
                     self._bar.call = call
                     self._bar.refresh()
-                if paused != self._in_call() and core.settings["handsfree"]:
-                    core.log("mic", "Call khatam: phir sun raha hoon" if paused else f"Call chal rahi hai ({call}): hands-free mic band")
+                if paused != self._in_call():
+                    paused = not paused
+                    core.log("mic", f"{_app(call)} mic use kar rahi hai: JARVIS chup hai aur nahi sun raha" if paused else "Mic wapas mil gaya: JARVIS phir haazir")
+                    core.emit("elsewhere", app=_app(call) if paused else "")
+                if n % 4:
+                    time.sleep(0.5)
+                    continue
                 if self._bar.minimized:
                     self._tell_bar()
                 if core.settings["aware"]:
                     self._aware.tick(self._busy(), call)
             except Exception as e:  # one bad look must not end the watch
                 core.log("err", f"Mini bar / awareness: {type(e).__name__}: {e}")
-            time.sleep(2)
+            time.sleep(0.5)
 
     def _busy(self):
         """Whether a word from JARVIS itself would come in between: it works or talks, the user speaks, or they spoke a minute ago."""
@@ -412,7 +443,7 @@ class Api:
         core.emit("private", on=on)
 
     def bar_status(self):
-        return {"on": core.settings["bar"], "call": self._bar.call, "moved": bool(core.settings["bar_at"])}
+        return {"on": core.settings["bar"], "call": _app(self._bar.call), "quiet": self._in_call(), "moved": bool(core.settings["bar_at"])}
 
     def played(self):
         """The page finished playing a reply."""
@@ -586,6 +617,11 @@ class Api:
                 self._go_on(n)
                 time.sleep(3)
                 continue
+            if take and (app := self._theirs(take[0])):
+                core.log("mic", f"(yeh {_app(app)} se kaha gaya tha, JARVIS se nahi: chhod diya)")
+                take[1].feed(None)
+                core.emit("hearing", text="")
+                take = None
             if take:
                 takes.put((n, take))
             else:
@@ -599,9 +635,9 @@ class Api:
         while item := takes.get():
             n, take = item
             try:
-                text, level = self._read(*take)
+                text, level, sure = self._read(*take)
                 if text:
-                    self._heard(text, level)
+                    self._heard(text, level, sure)
             except Exception as e:  # Gemini out
                 core.log("err", f"Awaz: {e}")
                 core.emit("state", value="idle")
@@ -613,9 +649,10 @@ class Api:
             if self._holder <= n:
                 self._held.clear()
 
-    def _heard(self, text, level):
+    def _heard(self, text, level, sure=True):
         """Hands-free: what becomes of the words just heard. If JARVIS was talking, its voice waits for this: a nod ("hmm, theek hai"), a
-        far voice or noise leave its talk as it was; anything else ends it, and the brain is told what the user didn't hear of it."""
+        far voice or noise leave its talk as it was; anything else ends it, and the brain is told what the user didn't hear of it.
+        sure: False when they were heard badly (_read): then they are no yes, and nothing is done on them before one."""
         stop = voice.is_stop(text) or voice.stops_all(text) or bool(self._line) and voice.hushes(text)
         if self._edge and echo.on() and not stop:  # the mic may be hearing JARVIS itself
             core.log("mic", f"(Edge awaaz ke dauran sirf 'ruko' maana jata hai) {text}")
@@ -631,7 +668,7 @@ class Api:
             return
         if not stop and (self._near(level) or voice.WAKE.search(text)):  # only what is surely the user's shifts the measure
             self._learn(level)
-        if not stop and self._replied(text):
+        if not stop and self._replied(text, sure):
             self._skip()
             return
         if not stop and not self._for_me(text):
@@ -643,16 +680,19 @@ class Api:
         nod = voice.is_nod(text) and self._line and "?" not in self._line  # after a question "haan" is the answer
         # a task is running: the words join it, without stopping it; unless they begin with "stop karo", "ruko": then they are a new message,
         # which ends the task (16 Dec: "stop karo yaar stop karo tum kya kar rahe ho" joined it, and it opened one more tab)
-        if nod or not stop and not voice.stops_first(text) and self._agent.note(text):
+        # a question is open and this is no yes or no: it ends the question and is the new message, instead of waiting behind it for 2 minutes
+        instead = sure and core.asking() and not core.password_open() and not voice.is_nod(text)
+        if nod or not stop and not instead and not voice.stops_first(text) and self._agent.note(text if sure else text + tools.UNCLEAR):
             self._note(text, "sirf haami: JARVIS apni baat jaari rakhta hai" if nod else "kaam ke dauran: chalte kaam mein shamil")
             if not nod and core.settings["interrupt"]:
                 self._skip()
             return
-        if self._line and not stop and not core.settings["interrupt"] and not voice.stops_first(text):  # its talk isn't broken off: this comes after it
+        if self._line and not stop and not instead and not core.settings["interrupt"] and not voice.stops_first(text):  # its talk isn't broken off: this comes after it
             self._quiet.clear()
-            self._inbox.put((self._turn, text, "user"))
+            self._inbox.put((self._turn, text, "user" if sure else "unclear"))
             return
-        self.send(text)
+        self.send(text, "user" if sure else "unclear")
+        self._called = -1  # said before another app took the mic, if one has it now: the answer waits until the mic is free
 
     def _for_me(self, text):
         """Whether hands-free takes these words as meant for JARVIS (Settings > Rokna > wake). A stop word and the answer to its question always are."""
@@ -689,9 +729,9 @@ class Api:
         return below if below >= FAR_DB else 0
 
     def _hear(self, stopped, hold=False):
-        """Record until stopped() or quiet. Returns (text, loudness in dB), or ('', 0) when nothing was said."""
+        """Record until stopped() or quiet. Returns what _read does, or ('', 0, True) when nothing was said."""
         take = self._record(stopped, hold)
-        return self._read(*take) if take else ("", 0)
+        return self._read(*take) if take else ("", 0, True)
 
     def _record(self, stopped, hold=False, wait=0):
         """Record until stopped() or quiet; the words stream to Gemini while they are spoken and show under the robot. wait: hands-free's
@@ -732,7 +772,8 @@ class Api:
         return pcm, ears[0], hold
 
     def _read(self, pcm, ears, hold):
-        """What was said in a recording: (text, loudness in dB); the text is '' for noise."""
+        """What was said in a recording: (text, loudness in dB, whether it was surely heard right); the text is '' for noise. A text that is
+        empty, unfinished or thin for so much speech is not taken as it is: the whole recording is listened to once more (_again)."""
         if hold or self._quiet.is_set():  # while JARVIS talks or works its state stays on the robot
             core.emit("state", value="thinking")
         start, audio, self._length = time.time(), voice.wav(pcm), len(pcm) / 32000
@@ -742,20 +783,64 @@ class Api:
             for old in sorted(HEARD.glob("*.wav"))[:-19]:
                 old.unlink(missing_ok=True)
             (HEARD / f"{time.strftime('%Y%m%d-%H%M%S')}.wav").write_bytes(audio)
+        level, sure = voice.level(pcm), True
         try:
             text, how = ears.finish(), "live"
         except Exception as e:  # every key out of live listening: the whole recording goes the batch way
             core.log("err", f"Live sunna: {e}")
             text, how = self._agent.transcribe(audio), "batch"
-        level = voice.level(pcm)
-        if not text and how == "live" and (vad.seconds(pcm) or 0) >= SPOKEN and not self._far(level):
-            try:  # a voice at the user's own loudness, yet the live line gave nothing back: the whole recording, once more
-                text, how = self._agent.transcribe(audio), "live khali, dobara"
-            except RuntimeError as e:
-                core.log("err", f"Dobara sunna: {e}")
+        else:
+            if not self._far(level) and (why := self._half(text, ears.whole, pcm)):
+                text, sure = self._again(text, ears.whole, pcm, audio)
+                how = f"live {why}, dobara ({'pakka' if sure else 'shak' if text else 'kuch nahi'})"
         core.log("mic", f"{len(pcm) / 32000:.1f}s awaz ({level:.0f} dB, peak {voice.peak(pcm)}) → {how} {time.time() - start:.1f}s: "
                         f"{text or '(kuch samajh nahi aaya)'}")
-        return text, level
+        return text, level, sure
+
+    def _half(self, text, whole, pcm):
+        """Why the live text can't be all that was said, for the log; '' when it can."""
+        if text:
+            return "adhoora" if not whole else "kam alfaaz" if self._thin(text, pcm) else ""
+        return "khali" if (vad.seconds(pcm) or 0) >= SPOKEN else ""  # a voice at the user's own loudness, yet nothing came back
+
+    def _thin(self, text, pcm):
+        """Whether these are too few words for so much speech."""
+        words = len(text.split())
+        if words >= THIN * len(pcm) / 2 / voice.RATE:  # enough even if every moment were speech: the usual case, without a look at the sound
+            return False
+        spoken = vad.seconds(pcm) or 0
+        return spoken >= THIN_FROM and words < THIN * spoken
+
+    def _again(self, text, whole, pcm, audio):
+        """A recording whose live text can't be trusted, listened to once more. Returns (text, whether it is sure). Sure is only what another model
+        hears too: the live one hears the same few words in a muffled voice every time, and calls them finished (tried 16 Dec). But it answers when
+        the others are busy, and then at least brings the rest of a sentence that it hadn't finished."""
+        ways = [lambda: self._agent.transcribe(audio)] + ([lambda: voice.hear(pcm)] if not whole else [])
+        heard, done, end = [""] * 2, queue.Queue(), time.time() + (AGAIN if text else 20)
+
+        def listen(i):
+            try:
+                heard[i] = ways[i]()
+            except Exception as e:
+                core.log("err", f"Dobara sunna: {e}")
+            done.put(i)
+
+        for i in range(len(ways)):
+            threading.Thread(target=listen, args=(i,), daemon=True).start()
+        for _ in ways:
+            try:
+                done.get(timeout=max(0, end - time.time()))
+            except queue.Empty:
+                core.log("err", "Dobara sunna: waqt par jawab nahi aaya")
+                break
+            if heard[0]:
+                break
+        other, rest = heard
+        text = max(text, rest, key=lambda t: len(t.split()))
+        if voice.agree(text, other):
+            text = max(text, other, key=lambda t: len(t.split()))
+            return text, not self._thin(text, pcm)
+        return text or other, False
 
     def _event(self, text):
         """A reminder that is due, or a background job that ended: queued like a message, but it doesn't stop what JARVIS is doing."""
@@ -821,9 +906,9 @@ class Api:
                 time.sleep(0.02)
             unheard, self._unheard = self._unheard, ""
         if kind != "late":  # words said during the last task were shown when they were heard
-            core.log("event" if event else "you", text)
+            core.log("event" if event else "you", text + ("  (saaf nahi suna)" if kind == "unclear" else ""))
             core.transcript("event" if event else "you", text)
-            core.emit("message", role="note" if event else "user", text=f"🔔 {text}" if event else core.hide(text))
+            core.emit("message", role="note" if event else "user", text=f"🔔 {text}" if event else core.hide(text) + ("  (saaf nahi suna)" if kind == "unclear" else ""))
         core.emit("state", value="thinking")
         try:
             shown, spoken, lang = self._agent.ask(text, lambda: self._turn != turn, kind, unheard)  # lines from the say tool are spoken meanwhile
@@ -853,6 +938,7 @@ class Api:
         while True:
             turn, text, final = self._lines.get()
             current = lambda: turn == self._turn
+            waits = lambda: self._in_call() and turn != self._called  # another app has the mic: a call or voice typing would hear JARVIS
 
             def started():  # heard from now on; also when it goes on after the user's words
                 self._line, self._unheard = voice.plain(text), ""
@@ -862,11 +948,15 @@ class Api:
                 if not current():  # ended by a new message, not by words that joined the task
                     self._unheard = rest
 
+            if final and waits() and current():
+                core.emit("state", value="idle")  # the page then says who has the mic
+            while waits() and current() and turn != self._hushed:
+                time.sleep(0.2)
             if current() and turn != self._hushed:
                 start = time.time()
                 self._drop.clear()
                 try:
-                    model = voice.say(text, core.settings["voice"], lambda: not current() or self._drop.is_set(), started, self._held.is_set, cut)
+                    model = voice.say(text, core.settings["voice"], lambda: not current() or self._drop.is_set(), started, lambda: self._held.is_set() or waits(), cut)
                     core.log("tts", f"{model} · {voice.VOICE[core.settings['voice']]} · {time.time() - start:.1f}s")
                 except Exception as e:
                     core.log("err", f"Gemini awaaz: {e}")

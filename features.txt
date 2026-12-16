@@ -765,6 +765,112 @@ Jahan target doubtful ho, click karne se pehle rukna success hai.
     test fixture nahi. Har failed action ka sabab aur hua kaam dikhayein.
 
 
+RAFTAAR AUR MAZBOOTI                                  USER KA HUKM
+----------------------------------------------------------------------
+    NATEEJA (16 Dec 2026) — Bana. Offline test pass, asli Gemini se nakli
+    chat par naapa. User ka apna test baqi. v2.8 mein commit hua.
+    • Wajah (log se): WhatsApp ka ek message 51 s, jis mein 42 s sirf
+      Gemini ka intezar. Har qadam ek sawal hai (2–6 s), aur 4 mein se
+      taqreeban 1 sawal Google ke paas 4–9 s atakta hai, jab ke wohi
+      sawal doosri key par usi lamhe 1–2 s mein aa jata hai.
+    • Doosri key se 2 s baad poocha jata hai (pehle 5 s). Kharch: andazan
+      aadhe sawal zyada.
+    • Page kholne ke nateeje mein hi us ki list aa jati hai jab wahan kuch
+      karna ho (open_chrome work=True). Sirf "khol do" par page nahi parha
+      jata. Aur lock khulne ke baad jab tak page nazar na aaye (4 s tak)
+      intezar, taake "phir dekho" wala sawal bache.
+    • Naap: poora message (kholna, lock, search, likhna) 7–8 sawal se 5,
+      aam waqt 37 s se 18 s. Google masroof ho to ab bhi der hoti hai
+      (ek dafa 38 s).
+    • Mic: headset 14 aur 16 Dec ko 6 dafa chalte chalte chup hua. Pehle
+      us waqt tak ki baat zaya hoti thi aur 5–9 s koi nahi sunta tha. Ab
+      1 s mein mic khud dobara khulta hai aur pehle kahi baat jaari rehti
+      hai. Asal sabab abhi maloom nahi; log ab har dafa likhega ke Windows
+      us waqt mic ko chalu kehta hai ya band.
+    • Band hone par crash: mini bar aur narangi glow dono har dafa crash
+      hote the (8 mein se 8). Ab 8 mein se 0.
+    USER KE TEST:
+[ ] A. WhatsApp par message ka kaam: pehle se jaldi ho.
+[ ] B. Roz ki baat-cheet: mic khud band ho to baat zaya na ho.
+[ ] C. JARVIS band karein: koi error na aaye.
+
+
+KHIRKI KE HISSE (kahan likhna hai)                   USER KA HUKM
+----------------------------------------------------------------------
+    NATEEJA (16 Dec 2026) — Bana. Offline test pass, asli Gemini se nakli
+    window par aazmaya. User ka apna test baqi. v2.8 mein commit hua.
+    • Wajah (log se): ek window mein do chats thin. Dayen wali ka likhne
+      ka dabba Windows ko "dropdown" batata hai, is liye JARVIS ki list
+      mein likhne ki sirf ek jagah thi: bayen wali. Dono dabbon ka naam
+      bhi ek hi tha, aur list mein left/right likha hi nahi hota tha.
+      6 dafa ghalat chat mein likha, aur "left/right" andaze se bataya.
+    • Ab jo dabba likhne deta hai woh likhne ki jagah gina jata hai, chahe
+      app use dropdown kahe.
+    • List khirki ke hisson mein bati hui aati hai: left / middle / right,
+      chaura / patla, hisse ka naam, us ke button aur us ka matn alag.
+      Aakhir mein: kahan kahan likha ja sakta hai, aur har dabbe ke saath
+      kya hai (jaise model ka naam) jis se pata chale kis ka hai.
+    • Keyboard kisi aur hisse mein ho to kuch likha nahi jata.
+    • Nateeja hissa bhi batata hai ("right part mein likha, wahan nazar aa
+      raha hai, chala gaya"). Wohi baat doosri chat ko bhejna ab "pehle
+      bhej chuka" nahi gina jata.
+    • Naap (asli Gemini, do chats wali nakli window): purana code 5 mein
+      se 1 sahi; naya code 12 mein se 12, 2–7 sawal har kaam. WhatsApp
+      jaisi nakli chat: 5 mein se 5, 5 sawal. Asli IDE window ka sirf
+      dhancha parha: dono dabbe apni apni taraf aur naam ke saath mile.
+    USER KE TEST:
+[ ] A. IDE mein: "Gemini ko likho ..." phir "Claude ko likho ...".
+       (16 Dec 17:49 aur 17:51: Gemini wali dono baatein sahi dabbe mein gayin.)
+[ ] B. "Gemini kis taraf hai, Claude kis taraf?"
+[ ] C. Sirf "right wale ko likho ..." (naam ke baghair).
+
+
+AADHI BAAT, SHAK, AUR DOOSRI APP KA MIC              USER KA HUKM
+----------------------------------------------------------------------
+    NATEEJA (16 Dec 2026) — Bana. Offline test pass, asli Gemini aur
+    asli Windows mic list se aazmaya. User ka apna test baqi. v2.8
+    mein commit hua.
+    • Wajah (log aur recordings se): mic aur PC theek. Google kabhi jumla
+      mukammal nahi bhejta tha (do din mein 11 dafa) aur JARVIS aadhe ko
+      poora hukm samajh leta tha: 17:53 par 10 alfaaz se script likhne
+      laga. Doosri app ko likhwai hui baat ko bhi hukm samjha.
+    • A. DOBARA SUNNA: jumla adhoora ho, khali ho, ya awaaz ke hisaab se
+      alfaaz bohat kam hon to poori recording dobara suni jati hai:
+      Gemini ke doosre model se, aur adhoora ho to live wale se bhi.
+      "Pakka" sirf tab jab doosra model bhi wohi sune. Adhoore par 6 s
+      se zyada intezar nahi.
+    • B. PEHLE POOCHNA: pakka na ho to chat mein "(saaf nahi suna)" likha
+      aata hai, aur koi bhi kaam (likhna, kholna, click, bhejna, worker,
+      memory ...) se pehle JARVIS poochta hai "Kya aap ne yeh kaha ...?".
+      Haan par wahin se kaam. Sirf dekhne aur batane wale kaam (search,
+      file parhna, mausam) nahi rukte. Yeh rok code mein hai, model ki
+      marzi par nahi. Saaf na suni "haan" bhi haan nahi gini jati.
+    • Sawal khula ho aur aap haan/nahi ke bajaye nayi baat kahein to
+      sawal khatam aur nayi baat shuru (pehle 2 minute atki rehti thi).
+    • C. DOOSRI APP KA MIC: call, voice typing ya recorder chale to JARVIS
+      na sunta hai na bolta hai; jawab rukta hai aur mic khali hote hi
+      bolta hai. Screen par likha aata hai kis app ke paas mic hai. Mic
+      khulne se pehle JARVIS se kahi baat gini jati hai. Us dauran F9 ya
+      likh kar baat ho sakti hai. Band karna: Settings > Aam > Mini bar.
+      Jo app crash ho kar Windows ki list mein reh jaye woh nahi ginte.
+    • "00:00" jaisa matn (model khamoshi par likhta hai) ab phenka jata
+      hai.
+    • Naap: 22 alfaaz ka jumla 14 par kaata gaya: 4 s mein poora, pakka.
+      Bohat dabi awaaz: live model 18-26 mein se 3-8 alfaaz deta hai aur
+      "mukammal" kehta hai: ab shak gina jata hai. Shak wale 11 jumle asli
+      dimagh ko: baghair poochhe kaam 0. Mic ka pata 0.1-0.5 s mein.
+    • Hadd: Gemini masroof ho (16 Dec raat tha) to doosra model waqt par
+      nahi sunta, aur JARVIS zyada dafa poochega. Chhoti si ghalti jahan
+      Google khud pakka ho (ek lafz badal jaye) is se nahi pakdi jati.
+    USER KE TEST:
+[ ] A. Roz ki tarah bolein: kya alfaaz poore aate hain?
+[ ] B. Mic se mooh pher kar ya dheemi awaaz mein kaam ka hukm dein:
+       "Kya aap ne yeh kaha" pooche; haan par kare, nahi par na kare.
+[ ] C. JARVIS unmute chhor kar yahan dictate karein: JARVIS na jawab de
+       na kuch kare, aur band karte hi phir sune.
+[ ] D. Dictation ke dauran F9 daba kar ek sawal poochein.
+
+
 12  MOBILE REMOTE                                     MUST + DISCUSS
 ----------------------------------------------------------------------
 Aapka goal — PC on ho, JARVIS online ho aur apna paired phone door se
@@ -814,6 +920,50 @@ Pehla faisla — mobile client
 [ ] Test — Wi-Fi se mobile data, network drop, PC sleep, reconnect,
     revoked phone, duplicate task, missed notification aur expired QR.
     Ek reconnect par aik hi call aur aik hi job action hona chahiye.
+
+PLAN (16 Dec 2026) — Sirf plan, kuch bana nahi. Faisle user ke baqi.
+  Ek jumla: phone par ek safha khule, jis se aap ghar ke PC wale isi
+  JARVIS se baat karein, likhein, photo bhejein aur kaam dekhein.
+  Dimagh, memory, passwords aur AI keys PC par hi rahenge.
+
+  Phone se PC tak rasta
+    1. Tailscale (tajweez, shuru ke liye). Phone aur PC ka apna private
+       network; internet par koi darwaza nahi khulta. Niji istemal muft,
+       server nahi chahiye. Phone par us ki app on honi chahiye.
+    2. Apna server (VPS + domain, mahana kharch). Kisi bhi phone se, extra
+       app nahi, multi-user ke liye yehi chahiye. Security hamare zimme.
+    Phone ka safha dono mein wohi; baad mein 1 se 2 par jana aasaan.
+
+  Phone ki hadein (reports; asli phone par 12-M0 mein dekhni hain)
+    Android browser: screen on ho to call theek. Lock ke baad reports ek
+    doosre ke khilaf hain. iPhone: home screen wala safha lock hote hi mic
+    kho deta hai, Safari ke andar chalta rehta hai; notification sirf home
+    screen wale safhe par (iOS 16.4+). Lock phone par ghanti bajna sirf
+    asli Android app se.
+
+  PC ki hadein
+    Yeh PC 2 ghante baad so jata hai. Soya PC door se nahi jagta, is liye
+    Mobile ON ho to JARVIS PC ko jagaye rakhega. Windows lock ho to baat,
+    chat aur files chalengi, mouse/keyboard wale kaam nahi.
+
+[ ] 12-M0. Faisle, aur user ke phone par mic ka chhota test.
+[ ] 12-M1. Settings > Mobile: ON/OFF (shuru mein OFF), QR (2 min), PC par
+    "yeh phone jorun?", phones ki list, hatana.
+[ ] 12-M2. Likh kar baat: wohi baat-cheet, chalta kaam, Stop.
+[ ] 12-M3. Voice call: call, beech mein bolna, mute, end, khud dobara
+    jurna. PC ka kamre wala mic aur speaker call mein band.
+[ ] 12-M4. Photo phone se.
+[ ] 12-M5. Notification (kaam khatam, reminder) aur phone se Haan/Nahi.
+[ ] 12-M6. Apna server (agar rasta 2, ya multi-user).
+[ ] 12-M7. Android app, sirf agar lock phone par ghanti lazmi ho.
+
+  Security: phone ko sirf ginti ke chand hukm milein (baat, stop, photo,
+  Haan/Nahi), PC ka poora darwaza nahi. Hataya hua phone foran kat jaye.
+  Password na phone par dikhe na wahan bheja jaye. Jab phone juda ho, PC
+  par nazar aaye.
+  Naya install: PC aur phone par Tailscale, aur QR banane ki chhoti
+  library. Awaaz ke liye pehle mojooda library (websockets); mobile data
+  par awaaz tootay to WebRTC (aiortc).
 
 Proposed remote flow  |  Mermaid
 ```mermaid
@@ -881,6 +1031,9 @@ PENDING  |  Aakhri phases. Filhaal koi design, install ya build nahi
     design/index.html (1 Saathi, 2 Pahaar, 3 Tota, 4 Khata, 5 Dial), har
     ek ka apna icon. User ne paanchon radd kiye (16 Dec): design woh khud
     kahin se layenge. Tab tak naya design nahi, pehle doosra qadam.
+    Yaad rakhna (user, 16 Dec raat): ChatGPT ne Mac walon ke liye jo
+    "skydive" nikala hai (naam jaise user ne likha) us ke logo aur design
+    se inspiration le kar JARVIS ka naam, logo aur icons banenge.
     Live logs main screen se hat kar Settings ke andar jayenge.
     Existing interface jaisa hai waisa rahe. Baad mein design meeting,
     chat, worker progress, charts, diagrams aur in-app previews ka plan.
@@ -905,7 +1058,8 @@ PENDING  |  Aakhri phases. Filhaal koi design, install ya build nahi
     • Jagah yaad rehti hai. Monitor nikal jaye to nazar aane wali screen
       par aa jati hai. JARVIS mouse chalaye to bar hat jati hai.
     • Call: kisi app ka mic chal raha ho (Windows batata hai). Settings >
-      Aam > Mini bar: chhup jaye / mic bhi band / kuch na badle.
+      Aam > Mini bar: JARVIS chup aur mic band (default 16 Dec se) / sirf
+      bar chhup jaye / kuch na badle.
     • Kharch: 27 MB RAM, CPU 0. OFF par iska process bhi band.
     • Limit: doosre monitor par asli test nahi hua (yahan ek hai).
       Awaaz record karne wali app bhi call gini jati hai.

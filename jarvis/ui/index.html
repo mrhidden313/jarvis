@@ -111,16 +111,16 @@
             <legend>Mini bar</legend>
             <label><input type="checkbox" name="bar"> Window minimize ho to desktop par choti si bar: JARVIS ka haal, mic ya Mute, Stop aur wapas kholne ka button</label>
             <label><input type="checkbox" name="bar_top"> Hamesha doosri windows ke upar rahe</label>
-            <label class="field"><span>Jab kisi app mein call chale</span>
-              <select name="bar_call" aria-label="Call ke waqt mini bar">
-                <option value="hide">Bar chhup jaye (default)</option>
-                <option value="pause">Bar chhup jaye aur hands-free ka mic bhi band ho</option>
+            <label class="field"><span>Jab koi aur app mic use kare (call, voice typing)</span>
+              <select name="bar_call" aria-label="Jab koi aur app mic use kare">
+                <option value="pause">JARVIS chup rahe aur na sune, bar bhi chhup jaye (default)</option>
+                <option value="hide">Sirf bar chhup jaye, JARVIS sunta rahe</option>
                 <option value="show">Kuch na badle</option>
               </select></label>
             <small id="bar-status">…</small>
             <div><button type="button" id="bar-reset" class="ghost">Jagah reset</button></div>
-            <small>Bar ko pakar kar kahin bhi rakhein, jagah yaad rehti hai. Call ka pata Windows se chalta hai (kaun si app mic istemal kar rahi hai);
-              awaaz record karne wali app bhi call gini jati hai.</small>
+            <small>Bar ko pakar kar kahin bhi rakhein, jagah yaad rehti hai. Kaun si app mic use kar rahi hai yeh Windows batata hai; awaaz record karne
+              wali app bhi gini jati hai. Us dauran global key daba kar ya likh kar JARVIS se phir bhi baat ho sakti hai.</small>
           </fieldset>
           <fieldset>
             <legend>Browser</legend>

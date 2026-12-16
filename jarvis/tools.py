@@ -1,5 +1,6 @@
 """JARVIS's tools. Gemini (and the local model) read each docstring and the type hints as the tool's description."""
 import difflib, fnmatch, functools, glob, io, json, mimetypes, os, re, shutil, subprocess, threading, time, urllib.error, urllib.parse, urllib.request, zipfile
+from collections import Counter
 from pathlib import Path
 from urllib.parse import quote_plus, unquote, urlparse
 from xml.etree import ElementTree
@@ -55,6 +56,29 @@ def resolve(path):
     return p if p.is_absolute() else core.HOME / p
 
 
+# what a tool call may do on words that were heard badly: look. Everything else waits for the user's yes (meant)
+LOOKS = {"list_folder", "read_file", "find_files", "web_search", "screenshot", "history", "say"}
+LOOK_ACTIONS = {"computer": {"windows", "look", "wait"}, "browser": {"read", "screenshot", "images"}, "memory": {"recall"}, "reminder": {"list"},
+                "youtube": {"search", "downloads", "playing"}, "worker": {"status"}, "volume": {""}}
+
+MISHEARD = "Nothing was done: the user's words were heard badly, and they did not confirm them. Call no more tools; ask in one short sentence what they said."
+UNCLEAR = " [heard badly: some words may be missing or wrong. Leave it aside if it doesn't fit the task, or ask]"  # added to words that join a task
+
+
+def meant(name, args):
+    """Whether this call may go ahead as far as the user's words go. Words that were heard badly do nothing by themselves: before their first step
+    that changes anything the user is asked once whether that is what they said. On 16 Dec half a sentence had a background job writing files."""
+    looks = name in LOOKS or name == "run_command" and read_only(str(args.get("command", ">"))) or \
+        str(args.get("action", args.get("to", ""))).strip().lower() in LOOK_ACTIONS.get(name, ())
+    if looks or _request["heard"]:
+        return True
+    if _request["heard"] is None:
+        words = core.redact(_request["words"], said=True)[:200]  # it is read out: no password in it
+        _request["heard"] = core.confirm(f"Awaaz saaf nahi aayi. Main ne yeh suna:\n«{words}»\nYehi kaha tha?",
+                                         voice=f"Awaaz saaf nahi aayi. Kya aap ne yeh kaha: {words}? Haan ya nahi?")
+    return _request["heard"]
+
+
 URL = re.compile(r"https?://[^\s<>\"'`)\]]+")
 _seen_urls = {}  # every URL in a tool result or a user message, oldest first
 
@@ -85,7 +109,7 @@ def tool(fn):
             # a saved secret goes nowhere but into the field it is for (computer and browser see to that themselves), unless the user says so
             own = fn.__name__ in ("memory", "say") or fn.__name__ in ("computer", "browser") and kwargs.get("action") == "type"
             sent = [] if own else core.secrets_in(" ".join(map(str, [*args, *kwargs.values()])))
-            out = fn(*args, **kwargs) if not sent or core.confirm(f"Aap ka saved secret '{sent[0]}' yahan ja raha hai: {fn.__name__}. Jaane dun?", voice=True) else NO
+            out = MISHEARD if not meant(fn.__name__, kwargs) else fn(*args, **kwargs) if not sent or core.confirm(f"Aap ka saved secret '{sent[0]}' yahan ja raha hai: {fn.__name__}. Jaane dun?", voice=True) else NO
         except Exception as e:
             out = f"Error: {e}"
         out = core.hide(out)  # the model never learns a saved password, so it can't tell it either
@@ -304,15 +328,17 @@ CHROME = r"(?:chrome|کروم|क्रोम)"
 NAMED = {"Chrome": rf"(?:{PLAIN}|\b(?:گوگل|نارمل|عام|गूगल|नॉर्मल|आम)\b)\W+{CHROME}\b(?!\W+(?:beta|dev|canary|بیٹا|बीटा))", "Chrome Beta": rf"\b{CHROME}\W+(?:beta\b|بیٹا|बीटा)",
          **{b: rf"\b{b}\b" for b in BROWSERS if b not in ("Chrome", "Chrome Beta")}}
 # what the user said this turn; the browser profile it asked for, when there is none of that name; whether a window full of tabs was kept open
-_request = {"typed": set(), "words": "", "profile": "", "kept": False, "stopped": lambda: False, "spoke": lambda: False, "computer": False}
+# heard: True, or None when the words were heard badly and the user hasn't been asked yet; then the answer
+_request = {"typed": set(), "words": "", "profile": "", "kept": False, "stopped": lambda: False, "spoke": lambda: False, "computer": False, "heard": True}
 listening = lambda: False  # whether the user is speaking right now; main.py says
 
 
-def hear(text, stopped=lambda: False, spoke=lambda: False):
+def hear(text, stopped=lambda: False, spoke=lambda: False, unclear=False):
     """A new message of the user: its links are real ones, and the browser and profile it names hold for this turn. stopped: whether the user
-    has ended this turn; spoke: whether they said something that the brain hasn't been told yet."""
+    has ended this turn; spoke: whether they said something that the brain hasn't been told yet; unclear: whether it was heard badly (meant)."""
     note_urls(text)
-    _request.update(typed=set(), words=text, profile="", kept=False, stopped=stopped, spoke=spoke, computer=bool(core.settings["computer"]))
+    _request.update(typed=set(), words=text.replace(UNCLEAR, ""), profile="", kept=False, stopped=stopped, spoke=spoke, computer=bool(core.settings["computer"]),
+                    heard=None if unclear or UNCLEAR in text else True)
 
 
 def _halt():
@@ -541,7 +567,7 @@ OPENING = 10  # seconds a browser gets to show a page, a new tab or its first wi
 
 
 @tool
-def open_chrome(url_or_search: str = "", tab: str = "", new_tab: bool = False, browser: str = "", profile: str = "") -> str:
+def open_chrome(url_or_search: str = "", tab: str = "", new_tab: bool = False, browser: str = "", profile: str = "", work: bool = False) -> str:
     """Show a website or a Google search in the user's own browser and profile (chosen in Settings), where they are signed in. It looks first
     at what is open: the tab that already has the site is used, else a new tab in the open window; the browser is started only if closed.
     Give a URL, a domain or search words; empty for the browser itself ("open my browser"). tab: the site's name as its tab title would
@@ -549,14 +575,33 @@ def open_chrome(url_or_search: str = "", tab: str = "", new_tab: bool = False, b
     browser, "Google Chrome" too, its name as they said it ("Google Chrome", "normal Chrome", "Chrome", "Edge"), in every step of that request:
     left out, the one in Settings opens, which may be another. It is found among those on the PC, and Settings stay. profile: only when the
     user names a browser profile: its name in Latin letters. The result says which browser and profile it really opened: tell the user that one.
-    To operate the page use computer; to read a public page yourself use the browser tool."""
+    work: True only when the user also asked for something to be read or done on that page (write to someone, find something there). The result
+    then lists what is on it, as computer look does: act on those numbers with computer right away, without a look in between. When they only
+    want it opened, leave it out: what is on their page is then theirs alone. To read a public page yourself use the browser tool."""
     name, folder, wrong = _where(browser, profile)
     if wrong:
         return wrong
     if tab and not url_or_search.strip() and not name and (w := _switch_tab(tab)):
         uia.activate(w.hwnd)
-        return f"Its tab is in front now: {w}"
-    return _show(web_address(url_or_search) if url_or_search.strip() else "", tab, name, new=new_tab, profile=folder)
+        told = f"Its tab is in front now: {w}"
+    else:
+        told = _show(web_address(url_or_search) if url_or_search.strip() else "", tab, name, new=new_tab, profile=folder)
+    return told + (_shown_page() if work and core.settings["computer"] and not told.startswith("Error") else "")
+
+
+def _shown_page():
+    """The list of what a page that has just come up shows: a look in a step of its own costs another question to Gemini (2 to 6 s each)."""
+    end, before = time.time() + COMING, None
+    try:
+        while True:
+            listed = _look()
+            now = len(_last["items"]), len(_last["texts"])
+            if listed and NO_PAGE not in listed and now == before or time.time() > end:
+                return "\n" + listed if listed else ""
+            before = now
+            time.sleep(0.4)
+    except LookupError:  # a window the user keeps from JARVIS
+        return ""
 
 
 @tool
@@ -1259,8 +1304,9 @@ overlay = screen.Overlay()
 _hands = {"at": None, "last": 0.0}  # where JARVIS left the pointer, to notice the user moving it
 # what the model knows of the screen: the window it read last, its controls by number, its texts, whether its page could be read, and the
 # highest number given. A number stays with its control until the next full list, so an old number can never mean another control
-_last = {"window": None, "items": {}, "texts": set(), "page": True, "top": 0}
+_last = {"window": None, "items": {}, "texts": [], "page": True, "top": 0}
 SETTLE = (0.5, 0.5, 0.8)  # seconds before each reading after an action: most buttons answer within half a second, a page takes longer
+COMING = 4  # seconds a page gets to come up after what stood there went away (a lock screen, a sign-in)
 LATE = 2.5  # and how much longer a window may take to open, when nothing else has changed
 A_LOT = 20  # controls that appeared or went away: past this the screen is a new one, and gets a full list
 NO_PAGE = "(The page itself can't be read yet, only the window's own buttons. Look again in a moment; if it stays so, look with a question.)"
@@ -1405,7 +1451,7 @@ def forget_numbers():
 
 
 def _know(window, items, reads, page):
-    _last.update(window=window, items=items, texts={c.name for c in reads}, page=page, top=max(items, default=_last["top"]))
+    _last.update(window=window, items=items, texts=[*reads], page=page, top=max(items, default=_last["top"]))
 
 
 def _look():
@@ -1418,21 +1464,58 @@ def _look():
     if len(acts) + len(reads) < 3:
         return None
     _know(w, dict(enumerate(acts, 1)), reads, page)
-    lines, texts = [f"Window in front: {w}"] + _listing(_last["items"]), [c.name for c in reads]
-    if len(texts) > TEXTS:  # the newest message of a chat is at the bottom
-        texts = texts[:TEXTS // 3] + ["…"] + texts[-TEXTS * 2 // 3:]
-    if uia.in_front(w.hwnd) and (at := uia.focus(w.hwnd)[0]).kind:
-        lines.append(f"The keyboard is in: {at}" if at.kind in uia.TYPED else "The keyboard is in no text field.")
-    return "\n".join(lines + (["Text: " + " | ".join(texts)] if reads else []) + ([] if page else [NO_PAGE]))
+    texts = {part: [c.name for c in found] for part, found in _by_part(reads).items()}
+    for part, said in texts.items():
+        if len(said) > (most := TEXTS // len(texts)):  # the newest message of a chat is at the bottom
+            texts[part] = said[:most // 3] + ["…"] + said[-most * 2 // 3:]
+    head, *parts = _listing(_last["items"], texts)
+    lines = [f"Window in front: {w}", *head[1]]
+    for part, shown in parts:
+        lines += [f"— In the {part}: —", *shown] + (["Text there: " + " | ".join(texts[part])] if part in texts else [])
+    if uia.in_front(w.hwnd) and (at := _placed(uia.focus(w.hwnd)[0])).kind:
+        lines.append(f"The keyboard is in: {at.there}" if at.kind in uia.TYPED else "The keyboard is in no text field.")
+    lines += ["Text: " + " | ".join(texts[""])] if "" in texts else []
+    return "\n".join(lines + ([_places(_last["items"])] if len(_boxes(_last["items"])) > 1 else []) + ([] if page else [NO_PAGE]))
+
+
+def _placed(focused):
+    """Where the keyboard is, with the part of the window that field is in."""
+    focused.part = next((c.part for c in _last["items"].values() if c.kind in uia.TYPED and c.name == focused.name and abs(c.rect[0] - focused.rect[0]) <= 12), "")
+    return focused
+
+
+def _by_part(items):
+    """{the part of the window: what of these is in it}, what is in none first, then from left to right."""
+    parts = {}
+    for c in items:
+        parts.setdefault(c.part, []).append(c)
+    return {p: parts[p] for p in sorted(parts, key=lambda p: (p != "", sum(c.center[0] for c in parts[p]) / len(parts[p])))}
+
+
+def _boxes(items):
+    """{part: the fields in it}, for the parts of the window where something can be written other than words to search for."""
+    return _by_part([c for c in items.values() if c.part and c.kind == "field" and not SEARCH_BOX.match(c.name)])
+
+
+def _places(items):
+    """The parts of the window one can write in, each with what tells it from the others: what its field says, and the controls next to that."""
+    number, told = {id(c): n for n, c in items.items()}, []
+    for part, fields in _boxes(items).items():
+        field = max(fields, key=lambda c: c.center[1])  # where a chat has its box
+        elsewhere = {c.name for c in items.values() if c.part != part}
+        gap = lambda c: max(c.rect[1] - field.rect[3], field.rect[1] - c.rect[3], 0) + max(c.rect[0] - field.rect[2], field.rect[0] - c.rect[2], 0)
+        near = sorted((c for c in items.values() if c.part == part and c.kind in ("button", "dropdown", "tab") and c.name not in elsewhere), key=gap)[:4]
+        told.append(f"{part}: " + ", ".join(f"[{number[id(c)]}] {c}" for c in fields[-3:]) + (f"; next to it: {', '.join(map(str, near))}" if near else ""))
+    return "Several parts of this window can be written in. They are different things: " + " || ".join(told)
 
 
 SHOWN, TEXTS = 120, 45  # controls and texts that a list names
 
 
-def _listing(items):
-    """The lines that tell the model what it can act on. A browser's tabs take one line, not two numbers each (they filled 39 of 90, 15 Dec),
-    and when a window has more than SHOWN controls, what says least goes first: icons, groups, then rows and links. Buttons and fields
-    always stay; the rest keeps its number and is found by its name."""
+def _listing(items, also=()):
+    """[(part of the window, the lines that tell the model what it can act on there)], what is in no part first; also: parts that have only text.
+    A browser's tabs take one line, not two numbers each (they filled 39 of 90, 15 Dec), and when a window has more than SHOWN controls, what
+    says least goes first: icons, groups, then rows and links. Buttons and fields always stay; the rest keeps its number and is found by its name."""
     tabs = [_tab_line(c.name, c.state == "selected", c.value) for c in items.values() if c.kind == uia.BROWSER_TAB]
     shown = {n: c for n, c in items.items() if c.kind != uia.BROWSER_TAB}
     every = len(shown)
@@ -1441,8 +1524,13 @@ def _listing(items):
             same = [n for n, c in shown.items() if c.kind == kind]
             for n in same[:over] if kind == "group" else same[-over:]:  # of a chat's messages the newest, at the bottom, stay
                 del shown[n]
-    return (["Tabs of this browser (switch or close one by its title): " + " | ".join(tabs)] if tabs else []) + [f"[{n}] {c}" for n, c in shown.items()] + (
-        [f"({every - len(shown)} more icons, groups and rows are not listed: click one by its name.)"] if every > len(shown) else [])
+    number, parts = {id(c): n for n, c in shown.items()}, _by_part(shown.values())
+    lines = {p: [f"[{number[id(c)]}] {c}" for c in parts.get(p, ())] for p in ["", *parts, *also]}
+    if tabs:
+        lines[""].insert(0, "Tabs of this browser (switch or close one by its title): " + " | ".join(tabs))
+    if every > len(shown):
+        lines[""].append(f"({every - len(shown)} more icons, groups and rows are not listed: click one by its name.)")
+    return [*lines.items()]
 
 
 def _in_hand():
@@ -1475,7 +1563,7 @@ def _squash(text):
 SEARCH_BOX = re.compile(r"\W*(search|find|address and search|تلاش|खोज)", re.I)  # how the name of one starts
 
 
-def _write(text, enter, secret, clear=False, name=""):
+def _write(text, enter, secret, clear=False, name="", aimed=None):
     """Type where the keyboard is, and read the field to see that the text got there; Enter is pressed only then. Returns the sentence that
     says so. Raises LookupError when it didn't, so that nothing is called sent that wasn't (the user, 15 Dec: "it lied three times").
     clear: what the field holds is selected first, so that the text replaces it. name: the saved secret in the text: the user is asked
@@ -1484,6 +1572,9 @@ def _write(text, enter, secret, clear=False, name=""):
     if text.endswith("\n"):
         text, enter = text.rstrip("\n"), True
     place, had = uia.focus(hwnd)
+    _placed(place)
+    if aimed and aimed.part and place.part and aimed.part != place.part:
+        raise LookupError(f"nothing was typed: the keyboard is in {place.there}, not in the {aimed.part}. Look, and click the right field first")
     if place.kind in NOT_TEXT or place.kind == "page":
         raise LookupError("nothing was typed: the keyboard is in no text field. Look, and give the number of the field as target")
     if re.fullmatch(r"(\{\w+\}\s*)+", text):
@@ -1495,9 +1586,9 @@ def _write(text, enter, secret, clear=False, name=""):
                 raise LookupError("nothing was typed. " + NO)
             if not (uia.activate(hwnd) and uia.in_front(hwnd)) or uia.focus(hwnd)[0].name != place.name:  # the question took the keyboard
                 raise LookupError("nothing was typed: the field lost the keyboard while the user was asked. Look, and type into the field again")
-    message = (hwnd, place.name, _squash(text))
+    message = (hwnd, place.name, place.part, _squash(text))  # with its part: to the other chat of the window it hasn't gone yet (16 Dec)
     if enter and time.time() - _sent.pop(message, 0) < TWICE:
-        raise LookupError(f"nothing was typed: exactly this was sent from {place} moments ago, and it went. If the user only repeated themselves, "
+        raise LookupError(f"nothing was typed: exactly this was sent from {place.there} moments ago, and it went. If the user only repeated themselves, "
                           "tell them it is sent. If they do want it there a second time, make the same call again")
     held, dialog, search = "", uia.dialog(hwnd), bool(SEARCH_BOX.match(place.name))
     if dialog and re.match(r"[A-Za-z]:[\\/]", text) and not Path(text).exists() and not any((c.kind, c.name) == ("button", "Save") for c in _last["items"].values()):  # "Saved Games" is a folder
@@ -1521,8 +1612,8 @@ def _write(text, enter, secret, clear=False, name=""):
             sure = False
         elif time.time() > end:
             says = "" if secret else f' It says "{" ".join((now or "").split())[-80:]}".'
-            raise LookupError(f"the text did NOT arrive in {place}.{says} " + ("Enter was not pressed: nothing was sent. " if enter else "") + "Look before you try again")
-    where = f" into {place}" if place.kind else ""
+            raise LookupError(f"the text did NOT arrive in {place.there}.{says} " + ("Enter was not pressed: nothing was sent. " if enter else "") + "Look before you try again")
+    where = f" into {place.there}" if place.kind else ""
     unread = ("A password field doesn't give its text back; what the window shows next tells whether it was right." if place.kind == "password field" else
               "Whether it was taken can't be read: look with a question before you report it.")
     if not enter:
@@ -1582,16 +1673,29 @@ _sent, TWICE = {}, 120  # what was sent from which field and when; seconds in wh
 def _showing_text(text):
     """What the last reading of the window shows with this text in it, other than the fields."""
     want = _squash(text.strip().split("\n")[-1])[:40]
-    return [str(c) for c in [*_last["items"].values(), *_last["texts"]] if want and getattr(c, "kind", "") not in uia.TYPED
-            and want in _squash(c if isinstance(c, str) else f"{c.name} {c.value}")]
+    return [c for c in [*_last["items"].values(), *_last["texts"]] if want and c.kind not in uia.TYPED and want in _squash(f"{c.name} {c.value}")]
+
+
+def _unseen(now, before):
+    """What of these wasn't there before. One more of the same counts: a message that goes to a second chat of a window stands in the first
+    already, and "nothing changed" made the model press Send again and again (16 Dec). A part of the window may get another name meanwhile."""
+    had, new = Counter((c.part, c.name) for c in before), []
+    for c in now:
+        new += [] if had[c.part, c.name] > 0 else [c]
+        had[c.part, c.name] -= 1
+    moved, fresh = Counter(name for (_, name), n in had.items() for _ in range(n)), []
+    for c in new:
+        fresh += [] if moved[c.name] > 0 else [c]
+        moved[c.name] -= 1
+    return fresh
 
 
 def _arrived(text, before):
     """Whether a text that was just entered shows in the window now. before: where it showed already."""
-    now = _showing_text(text)
-    if fresh := [c for c in now if c not in before]:
-        return f"\nThe text shows in the window: {fresh[0]}."
-    return f"\nThe text shows in the window, but it did before too: {now[0]}." if now else (
+    now, said = _showing_text(text), lambda c: (c.name if c.kind == "text" else str(c)) + f" (in the {c.part})" * bool(c.part)
+    if fresh := _unseen(now, before):
+        return f"\nThe text shows in the window: {said(fresh[0])}. So it has gone out: nothing more is to be pressed or looked up for it."
+    return f"\nThe text shows in the window, but it did before too: {said(now[0])}." if now else (
         "\nThe text does not show in the window. If it was a message, it is not certain that it was sent: look before you report it.")
 
 
@@ -1654,9 +1758,9 @@ def _before():
 def _outcome(action):
     """What an action changed, read back from the window: the model reports this instead of assuming that it worked (15 Dec: it pressed
     Mute and Pause twice, each undoing the last, and called both done)."""
-    known, window, seen = _last["items"], _last["window"], None
-    for pause in SETTLE:
-        time.sleep(pause)
+    known, window, seen, pauses, end = _last["items"], _last["window"], None, list(SETTLE), time.time() + COMING
+    while pauses:
+        time.sleep(pauses.pop(0))
         w = _front()
         if not (w and window and w.hwnd == window.hwnd):
             break
@@ -1671,12 +1775,14 @@ def _outcome(action):
         new = [c for c in acts if id(c) not in taken]
         said = lambda c: (c.name, c.state, "" if c.kind == "link" else c.value)  # a link's address changes by itself
         changed = [n for n in sorted(pairs) if said(known[n]) != said(pairs[n][0])]
-        texts = [c.name for c in reads if c.name not in _last["texts"]]
+        texts = _unseen(reads, _last["texts"])
         seen = (w, acts, reads, page, pairs, new, changed, texts, [n for n in known if n not in pairs])
         counter = lambda n: re.sub(r"\d+", "#", str(known[n])) == re.sub(r"\d+", "#", str(pairs[n][0]))
         left = any(c.kind == "menu item" and n not in pairs for n, c in known.items())
         if new or texts or not left and not all(map(counter, changed)):
             break  # more than a clock or a counter moved. A menu that went away may be opening something: what else changed is no answer yet
+        if not pauses and action in ("type", "key") and len(pairs) < len(known) and not left and time.time() < end:
+            pauses.append(0.4)  # what stood there went away and nothing has come yet: a page is loading (a lock screen, 16 Dec: one more look, 6 s)
     else:
         end = time.time() + LATE
         while (w := _front()) and w.hwnd == window.hwnd and action in ("click", "double_click") and time.time() < end:
@@ -1699,15 +1805,18 @@ def _outcome(action):
 
     def line(n):
         old, now = known[n], pairs[n][0]
+        if now.part:
+            return f"[{n}] in the {now.part}: {old} is now {now}" if str(old) != str(now) else f'[{n}] {now.kind} "{now.name}" now ends with "{now.value[-80:]}"'
         return f"[{n}] {old} is now {now}" if str(old) != str(now) else f'[{n}] {now.kind} "{now.name}" now ends with "{now.value[-80:]}"'
     matters = [n for n in changed if not pairs[n][1] or _flipped(known[n], pairs[n][0])]  # every renamed or switched one is told: its number stays in use
     parts = [*map(line, matters + [n for n in changed if n not in matters][:12])]
     if numbers:
-        parts.append("new: " + ", ".join(f"[{n}] {c}" for n, c in numbers.items()))
+        number = {id(c): n for n, c in numbers.items()}
+        parts += [f"new{' in the ' * bool(p)}{p}: " + ", ".join(f"[{number[id(c)]}] {c}" for c in cs) for p, cs in _by_part(new).items()]
     if gone:
         parts.append("gone: " + ", ".join(f"[{n}] {known[n].kind} \"{known[n].name}\"" for n in gone))
     if texts:
-        parts.append("new text: " + " | ".join(texts[:8]))
+        parts += [f"new text{' in the ' * bool(p)}{p}: " + " | ".join(c.name for c in cs[:8]) for p, cs in _by_part(texts).items()]
     top = _last["top"] + len(new)
     _know(w, {**{n: c for n, (c, _) in pairs.items()}, **numbers}, reads, page)
     _last["top"] = top
@@ -1802,7 +1911,7 @@ def _with_numbers(hits, acts):
             _last["top"] += 1
             number[id(c)] = _last["top"]
             _last["items"][_last["top"]] = c
-    return "; ".join(f"[{number[id(c)]}] {c}" for c in hits[:12]) + (f" and {len(hits) - 12} more" if len(hits) > 12 else "")
+    return "; ".join(f"[{number[id(c)]}] {c.there}" for c in hits[:12]) + (f" and {len(hits) - 12} more" if len(hits) > 12 else "")
 
 
 @tool
@@ -1880,12 +1989,12 @@ def computer(action: str, target: str = "", text: str = "", enter: bool = False,
         named = [_numbered(t) for t in targets] if action not in ("scroll", "key") else [None]
     except LookupError as e:
         return f"Error: {e}"
-    what = ", ".join(map(str, named)) if all(named) else target
+    what, plain = (", ".join(c.there for c in named), " ".join(map(str, named))) if all(named) else (target, target)
     if action == "type" and named[0] and named[0].kind in NOT_TEXT:  # seen 15 Dec: an old list's tab number, and the text went into a chat
         return f"Error: {named[0]} is a {named[0].kind}, not a place to type. Give a field from the last look, or look again."
     if action == "key" and text.replace(" ", "").lower() in ("alt+f4", "ctrl+shift+w") and (w := _front()) and (told := _keeps_tabs([w])):
         return told
-    risky, secret, given, place = action in ("click", "double_click") and bool(RISKY_CLICK.search(what)), "", False, ""
+    risky, secret, given, place = action in ("click", "double_click") and bool(RISKY_CLICK.search(plain)), "", False, ""
     if action == "type":
         w = _last["window"]
         place = f"{what or 'field'} · {w and (_place(uia.address(w.hwnd) or '')[0] or w) or ''}"[:200] if text.lstrip().startswith("{") else ""
@@ -1920,7 +2029,7 @@ def computer(action: str, target: str = "", text: str = "", enter: bool = False,
                 except LookupError as e:
                     if not i:
                         raise
-                    what, stopped = ", ".join(map(str, named[:i])), f" Then stopped: {e}."  # what was pressed stays pressed: say so
+                    what, stopped = ", ".join(c.there for c in named[:i]), f" Then stopped: {e}."  # what was pressed stays pressed: say so
                     break
                 if action == "move":
                     screen.move(x, y)
@@ -1932,7 +2041,7 @@ def computer(action: str, target: str = "", text: str = "", enter: bool = False,
                 screen.click(*_point(target)[:2])
                 time.sleep(0.2)
             shown = _showing_text(text)
-            out = _write(text, enter, typed != text, clear, "" if given else secret)
+            out = _write(text, enter, typed != text, clear, "" if given else secret, named[0])
             _request["typed"].add((secret, place))
             if "took it and closed" in out:
                 _calm()
