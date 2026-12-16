@@ -2,7 +2,7 @@
 readers use. JARVIS learns each button, field, link and list item by name and position in a fraction of a second, without a screenshot or
 a Gemini call; the open-source Windows agents (Windows-Use, Windows-MCP, Microsoft's UFO2) work the same way. A screenshot is left for
 what the tree doesn't show (pictures, games, apps drawn by hand)."""
-import ctypes, os, re, sys, threading, time
+import contextlib, ctypes, os, re, sys, threading, time
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +15,7 @@ user32.GetWindow.restype = user32.GetForegroundWindow.restype = user32.GetTopWin
 for _fn in (user32.IsWindowVisible, user32.IsIconic, user32.BringWindowToTop, user32.SetForegroundWindow):
     _fn.argtypes = (wintypes.HWND,)
 user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
+user32.SetWindowPos.argtypes = (wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT)
 user32.IsWindowEnabled.argtypes = (wintypes.HWND,)
 user32.IsWindow.argtypes, user32.PostMessageW.argtypes = (wintypes.HWND,), (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
 user32.WindowFromPoint.argtypes, user32.WindowFromPoint.restype = (wintypes.POINT,), wintypes.HWND
@@ -193,6 +194,10 @@ def dialog(hwnd):
 
 def title(hwnd):
     return _text(user32.GetWindowTextW, hwnd)
+
+
+def app(hwnd):
+    return _app(hwnd)[0]
 
 
 def in_front(hwnd):
@@ -443,6 +448,73 @@ def monitor(hwnd):
     user32.MonitorFromWindow.restype = wintypes.HMONITOR
     user32.GetMonitorInfoW(wintypes.HMONITOR(user32.MonitorFromWindow(wintypes.HWND(hwnd), 2)), ctypes.byref(info))  # 2: the nearest one
     return info.whole.left, info.whole.top, info.whole.right, info.whole.bottom
+
+
+def foreground():
+    """The window that has the keyboard, whosever it is."""
+    return user32.GetForegroundWindow()
+
+
+def covered(hwnd):
+    """Whether other windows lie over all of this one, as far as 81 points of it tell."""
+    left, top, right, bottom = place(hwnd)
+    return all(user32.GetAncestor(user32.WindowFromPoint(wintypes.POINT(left + (right - left) * x // 10, top + (bottom - top) * y // 10)), 2) != hwnd
+               for x in range(1, 10) for y in range(1, 10))
+
+
+SLIVER, WAKES = 2, 0.6  # pixels of a window that show while it is looked into; seconds its page gets to be drawn anew (0.3 was enough, 16 Dec)
+
+
+@contextlib.contextmanager
+def glimpse(hwnd):
+    """Within this the window can be read as it is now; tells whether it lay hidden. A browser stops drawing a page that other windows cover: its
+    tree then keeps saying what was there before (25 s old text, 16 Dec). For it to go on, two pixels of the window are enough: so many show at the
+    edge of the screen for that moment, and the keyboard stays where it is. Then the window is back in its place, behind the same one as before.
+    A minimized window is put behind all others first: nothing of it can be read."""
+    _automation()  # this thread then counts in real pixels
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
+        user32.SetWindowPos(hwnd, 1, 0, 0, 0, 0, 0x13)  # HWND_BOTTOM; no size, no move, no activate
+        time.sleep(0.3)
+    hidden = covered(hwnd)
+    if not hidden or _text(user32.GetClassNameW, hwnd) not in BROWSERS:
+        yield hidden
+        return
+    left, top, *_ = place(hwnd)
+    above = user32.GetWindow(hwnd, 3)  # GW_HWNDPREV; of those that aren't always on top
+    while above and (user32.GetWindowLongW(above, GWL_EXSTYLE) & 8 or not user32.IsWindowVisible(above)):
+        above = user32.GetWindow(above, 3)
+    x, _, wide, _ = (user32.GetSystemMetrics(i) for i in (76, 77, 78, 79))  # the virtual screen: every monitor
+    user32.SetWindowPos(hwnd, -1, x + wide - SLIVER, top, 0, 0, 0x11)  # HWND_TOPMOST; no size, no activate
+    try:
+        time.sleep(WAKES)
+        yield hidden
+    finally:
+        user32.SetWindowPos(hwnd, -2, 0, 0, 0, 0, 0x13)  # HWND_NOTOPMOST
+        # in front it stays when the user has turned to it meanwhile, or when only windows that are always on top lay over it
+        if foreground() == hwnd or not above or not user32.SetWindowPos(hwnd, above, left, top, 0, 0, 0x11):
+            user32.SetWindowPos(hwnd, 0, left, top, 0, 0, 0x15)  # 4: the order stays
+
+
+def said(hwnd, span=None):
+    """(all texts of a window in the order of the page, with what is scrolled out of sight; the names of its buttons). span: only what lies
+    between these two distances from the window's left edge, which is one part of it."""
+    auto, texts, buttons = _automation(), [], []
+    request = auto.CreateCacheRequest()
+    for prop in (NAME, KIND, RECT):
+        request.AddProperty(prop)
+    wanted = auto.CreateOrCondition(auto.CreatePropertyCondition(KIND, 50020), auto.CreatePropertyCondition(KIND, 50000))
+    try:
+        left = auto.ElementFromHandle(hwnd).CurrentBoundingRectangle.left
+        for part in _parts(hwnd):
+            found = part.FindAllBuildCache(4, wanted, request)
+            for e in (found.GetElement(i) for i in range(found.Length)):
+                r, name = e.CachedBoundingRectangle, " ".join((e.CachedName or "").split())
+                if name and (not span or span[0] <= (r.left + r.right) / 2 - left <= span[1]):
+                    (texts if e.CachedControlType == 50020 else buttons).append(name)
+    except Exception as e:  # COM's own error class: the window closed, or its tree changed under the reading
+        raise LookupError("that window has closed or does not answer") from e
+    return texts, buttons
 
 
 def pointer_over(hwnd):

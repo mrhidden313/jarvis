@@ -17,6 +17,7 @@ SKILLS = Path(__file__).parent / "skills"
 INSTALLER = "irm https://antigravity.google/cli/install.ps1 | iex"  # Google's official installer: per user, no admin rights, checks SHA-512
 EFFORTS = ("low", "medium", "high")
 IDLE_CLOSE = 600  # seconds with no job running before the agy process is closed; its conversations stay resumable
+taken = lambda job, report: False  # set by goal.py: whether a goal takes the end of this job, so that the user needn't be told of it
 COMMAND = None  # the ACP server command; tests put a fake agent here
 NO_WINDOW = subprocess.CREATE_NO_WINDOW
 URL = re.compile(r"https://[^\s\"'<>]+")
@@ -619,15 +620,18 @@ def _end(job, status, report):
     _changed(job)
     core.log("worker", f"{job['id']} · {status}")
     core.emit("message", role="note", text=f"🛠 Worker {job['id']}: {ICONS.get(status, status)}")
-    if status != "cancelled":  # the user stopped it and has already been told
+    if status == "cancelled":  # the user stopped it and has already been told
+        taken(job, "")
+    else:
         files = ""
         if job["files"]:  # checked here, so the brain can report without spending a step on it
             here = [f for f in job["files"] if Path(f).exists()]
             gone = [f for f in job["files"] if f not in here]
             files = (f"\nFiles it touched, checked by the application: on disk: {', '.join(here) or 'none'}"
                      + (f"; not on disk now: {', '.join(gone)}" if gone else ""))
-        core.event(f"Background worker job {job['id']} ended: {status}. Goal: {job['goal']}\n"
-                   f"Worker's report:\n{report[-3000:] or '(no report)'}{files}")
+        told = f"Worker's report:\n{report[-3000:] or '(no report)'}{files}"
+        if not taken(job, told):
+            core.event(f"Background worker job {job['id']} ended: {status}. Goal: {job['goal']}\n{told}")
     timer = threading.Timer(IDLE_CLOSE, _close_if_idle)
     timer.daemon = True
     timer.start()

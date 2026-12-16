@@ -236,6 +236,27 @@
                 <li>Khatra: ghalat click ho sakta hai. Send / Delete / Buy jaise button pe Hifazat mode ke mutabiq poochhta hai.</li>
                 <li>Screen ki tasveer samajhne ke liye Google Gemini ko jaati hai. Private cheezein khuli hon to on na karein.</li></ul></details>
             </article>
+            <article class="feature">
+              <div class="feature-head"><span class="feature-icon">🎯</span>
+                <div><b>Goal mode</b><small>Ek maqsad dein: JARVIS likhta, jawab ka intezar karta, parakhta aur agla message bhejta rehta hai jab tak kaam mukammal na ho</small></div>
+                <label class="switch"><input type="checkbox" name="goals" aria-label="Goal mode"><span></span></label></div>
+              <details><summary>Tafseel aur had</summary>
+                <label class="field"><span>Itne chakkar ke baad ruk kar poochhe</span>
+                  <select name="goal_rounds" aria-label="Goal ke chakkar">
+                    <option value="10">10</option><option value="20">20 (default)</option><option value="40">40</option><option value="100">100</option>
+                  </select></label>
+                <label class="field"><span>Itne waqt ke baad ruk kar poochhe</span>
+                  <select name="goal_minutes" aria-label="Goal ka waqt">
+                    <option value="30">30 minute</option><option value="60">1 ghanta (default)</option><option value="120">2 ghante</option><option value="240">4 ghante</option>
+                  </select></label>
+                <ul>
+                <li>Do jagah chalta hai: kisi chat window mein (doosri AI ke saath), ya peeche worker ke saath (files, code).</li>
+                <li>Intezar muft hai. Har chakkar par Gemini ki ek request lagti hai: jawab parakhne aur agla message banane ki.</li>
+                <li>Window peeche reh sakti hai. Sirf likhte waqt chand second samne aati hai, jab aap ke haath ruke hon, phir aap ki window wapas.</li>
+                <li>Minimize na karna behtar hai: minimize ho to JARVIS use baqi windows ke peeche khol deta hai.</li>
+                <li>Jahan insaan parhta ho (WhatsApp, email), wahan har message aap ki haan ke baad jata hai.</li>
+                <li>Teen chakkar mein koi faida na ho to khud rukta hai. Rokna: "ruko", Esc, ya "Rokna aur ijazat" tab. Wapas chalana: "Goal jari rakho".</li></ul></details>
+            </article>
           </div>
         </div>
 
@@ -455,7 +476,7 @@
           <fieldset>
             <legend>Bol kar ya key se rokna</legend>
             <small><b>Esc</b>: jab JARVIS mouse aur keyboard chala raha ho, kisi bhi app mein Esc dabayein. Woh foran haath utha leta hai.</small>
-            <small><b>"Ruko"</b>: abhi wala kaam aur awaaz band, peeche ke kaam jaari. <b>"Chup"</b>: kaam ke dauran sirf awaaz band, kaam jaari. <b>"Sab kaam rok do"</b>: peeche ke kaam aur downloads bhi. Jo ho chuka ho woh wapas nahi hota.</small>
+            <small><b>"Ruko"</b>: abhi wala kaam, goal aur awaaz band, peeche ke baqi kaam jaari. <b>"Chup"</b>: kaam ke dauran sirf awaaz band, kaam jaari. <b>"Sab kaam rok do"</b>: peeche ke kaam aur downloads bhi. Jo ho chuka ho woh wapas nahi hota.</small>
           </fieldset>
           <fieldset>
             <legend>Hands-free</legend>

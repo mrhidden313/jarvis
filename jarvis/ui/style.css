@@ -47,7 +47,7 @@ body[data-state=speaking] #avatar { animation-duration: 2s; }
 #log { flex: 1; overflow-y: auto; padding: 8px 14px; font: 12.5px/1.6 "Cascadia Mono", Consolas, monospace; white-space: pre-wrap; word-break: break-word; }
 .line { color: var(--muted); }
 .k-you { color: var(--fg); } .k-jarvis { color: var(--accent); } .k-mic { color: var(--listen); } .k-llm { color: #c792ea; }
-.k-tool { color: #ffcb6b; } .k-tts { color: #8bd49c; } .k-ctx { color: #89ddff; } .k-err { color: #ff6b6b; } .k-sys { color: var(--fg); } .k-event { color: #f78c6c; } .k-worker { color: #f6c177; }
+.k-tool { color: #ffcb6b; } .k-tts { color: #8bd49c; } .k-ctx { color: #89ddff; } .k-err { color: #ff6b6b; } .k-sys { color: var(--fg); } .k-event { color: #f78c6c; } .k-worker, .k-goal { color: #f6c177; }
 
 .right { border-left: 1px solid var(--line); }
 .chat-bar { display: flex; align-items: center; gap: 2px; padding: 6px 8px 6px 16px; border-bottom: 1px solid var(--line);

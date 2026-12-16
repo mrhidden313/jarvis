@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 os.environ["JARVIS_HOME"] = tempfile.mkdtemp(prefix="jarvis-test-")  # the test run's memory, reminders and chats stay out of the real JARVIS Home
 from google.genai import errors, types
-from jarvis import agent, core, reminders, screen, sound, tools, uia, voice
+from jarvis import agent, core, goal, presence, reminders, screen, sound, tools, uia, voice, worker
 from jarvis.agent import Agent
 
 sys.stdout.reconfigure(encoding="utf-8")
@@ -30,6 +30,16 @@ for c in ["Remove-Item x", "Get-ChildItem | Remove-Item", "gci | % { $_.Delete()
           "Format-Volume -DriveLetter E", "Start-Process notepad", "Get-Process | Stop-Process", "cmd /c del x", "Invoke-WebRequest http://x -OutFile y",
           "Select-Object @{n='x';e={Remove-Item C:/x}}"]:
     assert not tools.read_only(c), c
+
+
+
+def came(check, secs=10):
+    """Wait for something that another thread does; whether it came."""
+    end = time.time() + secs
+    while not check() and time.time() < end:
+        time.sleep(0.02)
+    return check()
+
 
 # tools
 assert len(tools.clip("x" * 10_000)) < 4100
@@ -728,6 +738,23 @@ tools._jobs[91] = {"title": "Film", "files": set(), "done": 0, "total": 0, "stat
 ender.send("chup ho jao")
 assert ender._turn == 5 and ender._hushed == 5 and ender._drop.is_set() and ender._inbox.empty()
 assert [j["id"] for j in ender.running()] == ["now", "w1", "#91"]
+# a goal stands in that list, with its job as one thing; "ruko", Esc and the bar's Stop end it, "chup" doesn't, "ruko, ..." only while JARVIS does nothing else
+real_goals, stopped_goals = (main.goal.recent, main.goal.stop_all, main.goal.stop), []
+main.goal.recent, main.goal.stop_all, main.goal.stop = lambda: [{"id": "g3", "job": "w1", "what": "Goal 2/20: shop"}], lambda: stopped_goals.append("all"), stopped_goals.append
+assert [j["id"] for j in ender.running()] == ["now", "g3", "#91"]
+ender.stop_one("g3")
+assert stopped_goals == ["g3"] and not ended_jobs
+aside = main.Api.__new__(main.Api)
+aside.__dict__.update(ender.__dict__, _line=None, _inbox=queue.Queue(), _quiet=threading.Event())
+for words, free, ends in (("ruko", False, True), ("ruko, pehle yeh batao ke kal kya hai", True, True), ("ruko, pehle yeh batao ke kal kya hai", False, False), ("chup ho jao", False, False), ("kal kya hai", True, False)):
+    stopped_goals[:] = []
+    (aside._quiet.set if free else aside._quiet.clear)()
+    aside.send(words)
+    assert bool(stopped_goals) is ends, (words, free)
+stopped_goals[:] = []
+aside._emergency(), aside._bar_stop()
+assert stopped_goals == ["all", "all"]
+main.goal.recent, main.goal.stop_all, main.goal.stop = real_goals
 ender.stop_one("#91")
 assert tools._jobs[91]["stop"].is_set() and ender._turn == 5 and not ended_jobs  # that one alone
 tools._jobs[91]["stop"].clear()
@@ -1221,7 +1248,7 @@ assert core.DATA == Path(os.environ["JARVIS_HOME"]) and all(d.is_dir() for d in 
 
 # feature switches: a feature switched off in Settings takes its tool away; computer use and the worker start off
 names = lambda: [f.__name__ for f in tools.active()]
-assert len(tools.ALL) == 21 and "quiet_time" not in names() and "computer" not in names() and "worker" not in names() and "web_search" in names()
+assert len(tools.ALL) == 22 and "quiet_time" not in names() and "computer" not in names() and "worker" not in names() and "web_search" in names()
 core.settings["search"], core.settings["computer"], core.settings["worker"] = False, True, True
 assert "web_search" not in names() and "computer" in names() and "worker" in names()
 assert "# Skill: the background worker" in Agent()._system()  # the worker's skill rides along only while the worker is on
@@ -2157,6 +2184,237 @@ core.settings["mode"], approve[0], asked[:] = "risky", False, []
 tools.computer(action="look")
 assert "said no" in tools.computer(action="click", target="1") and asked == ['Screen: click button "Send"']  # risky by the control's name
 assert tools.computer(action="fly").startswith("Error")
+# goals in a window (goal.py): it waits for the whole answer, judges it by the goal, writes the next message, and again, until one thing ends it
+room = {"lines": ["Chat history", "Hello, how can I help?"], "buttons": ["Stop sharing"], "tabs": [uia.Tab("New chat - Claude", True, "a"), uia.Tab("Film - YouTube", False, "b")],
+        "hidden": True, "link": "https://claude.ai/new", "answers": [], "app": "Chrome Beta"}
+
+
+@contextlib.contextmanager
+def peek(hwnd):
+    hands.append(("peek", hwnd))
+    yield room["hidden"]
+
+
+def chosen(tab):
+    hands.append(("tab", tab.title))
+    for t in room["tabs"]:
+        t.selected = t is tab
+    return True
+
+
+def sends(combo):
+    """Enter: the message stands in the chat, and what the other side says to it after that."""
+    words, _ = keys["held"], plain_press(combo)
+    if combo == "enter" and not keys["held"]:
+        desk["reads"].append(uia.Control("text", words, "", (0, 150, 300, 170)))
+        room["lines"] += ["You said: " + words, *(room["answers"].pop(0) if room["answers"] else [])]
+
+
+def settled(g, seconds=8):
+    """The goal, once it stands still."""
+    assert came(lambda: g["status"] != "running" and not any(t.name == g["id"] for t in threading.enumerate()), seconds), (g, room)
+    return g
+
+
+def plan(step="next", text="", note="Kuch mila.", proof="", progress=True, reader="program"):
+    return {"note": note, "progress": progress, "step": step, "text": text, "proof": proof, "reader": reader}
+
+
+plain_press, plans, prompts, goal_events, real_goal = screen.press, [], [], [], {n: getattr(goal, n) for n in ("QUIET", "EVERY", "BEHIND", "SILENT", "LOST", "REST", "AGAIN", "decide")}
+
+
+def decide(prompt, schema):
+    prompts.append(prompt)
+    if isinstance(plans[0], Exception):
+        raise plans.pop(0)
+    return json.dumps(plans.pop(0))
+
+
+def begin(*steps, answers=(), target="1", **more):
+    """A goal with these judgements and these answers of the other side, started from a fresh look at the window."""
+    plans[:], prompts[:], goal_events[:], hands[:], asked[:] = steps, [], [], [], []
+    room.update(lines=["Chat history", "Hello, how can I help?"], answers=[list(a) for a in answers], tabs=[uia.Tab("New chat - Claude", True, "a"), uia.Tab("Film - YouTube", False, "b")])
+    keys.update(to="jarvis", held="", keeps=False, deaf=False), tools._sent.clear(), shut.clear()
+    tools.computer(action="look")
+    told = tools.goal(**{"action": "start", "task": "Get a plan for the shop", "done_when": "the plan has prices", "target": target} | more)
+    return told, max(goal._goals.values(), key=lambda g: int(g["id"][1:]), default=None)
+
+
+goal.QUIET, goal.EVERY, goal.BEHIND, goal.SILENT, goal.LOST, goal.REST, goal.AGAIN, goal.decide = 0.05, 0.01, 0.01, 1, 60, 0, 0.01, decide
+goal_before = {n: getattr(uia, n) for n in ("said", "glimpse", "app", "address", "foreground", "choose")}, presence.idle, screen.put_pointer, core.event, core.settings["mode"]
+uia.said, uia.glimpse, uia.app = lambda hwnd, span=None: (list(room["lines"]), list(room["buttons"])), peek, lambda hwnd: room["app"]
+uia.address, uia.foreground, uia.choose, uia.tabs = lambda hwnd, *_: room["link"], lambda: 99, chosen, lambda hwnd: room["tabs"] if hwnd == 7 else []
+uia.place, shut, uia.gone = lambda hwnd: (0, 0, 1000, 1000), set(), lambda hwnd: hwnd in shut
+presence.idle, screen.put_pointer, core.event, screen.press = lambda: 30, lambda at: hands.append(("pointer", at)), goal_events.append, sends
+core.settings.update(mode="risky", goal_rounds="20", goal_minutes="60")
+desk.update(front=chat, acts=[uia.Control("field", "Message", "", (0, 0, 100, 20)), uia.Control("button", "Send", "", (900, 500, 1000, 540))],
+            reads=[uia.Control("text", "Hello, how can I help?", "", (0, 100, 300, 120))])
+keys["in"] = desk["acts"][0]
+# what it can't start with is told, and what is missing
+assert "done_when is missing" in tools.goal(action="start", task="Get a plan") and "task is empty" in tools.goal(action="start", done_when="x")
+for target, why in (("", "say where"), ("2", "is not a field"), ("77", "no [77]"), ("nothing like it", "say where")):
+    assert why in begin(target=target)[0], target
+desk["acts"][0].name = "Search chats"
+assert "is not a field to write messages in" in begin()[0] and not goal._goals
+desk["acts"][0].name = "Message"
+assert tools.goal(action="status") == "No goals yet." and tools.goal(action="stop") == "Error: there is no goal yet."
+# two rounds and the end: each message waits for the whole answer; only what is new is judged; the user gets their window and pointer back, and
+# what the brain had looked at stays its own
+told, g = begin(plan(text="Make a plan\nfor a shop"), plan(text="Add prices", note="Plan mila, prices nahi."), plan("done", proof="Total: 4500 rupees", note="Prices bhi aa gayin."),
+                answers=[["Here is a plan.", "Step 1: rent"], ["Total: 4,500 Rupees"]])
+assert g and told.startswith(f"Started goal {g['id']}") and not asked, (told, asked)
+settled(g)
+assert (g["status"], g["round"], g["notes"]) == ("done", 2, ["1. Plan mila, prices nahi.", "2. Prices bhi aa gayin."]), g
+assert [h[1] for h in hands if h[0] == "type"] == ["Make a plan for a shop", "Add prices"]  # a line break would have sent half of it
+assert [h for h in hands if h[0] in ("front", "pointer")][-2:] == [("pointer", pointer[0]), ("front", 99)] and tools._last["items"][1].name == "Message"
+assert "Goal: Get a plan for the shop" in prompts[0] and "Complete when: the plan has prices" in prompts[0] and "Hello, how can I help?" in prompts[0]
+assert "Step 1: rent" in prompts[1] and "Hello, how can I help?" not in prompts[1] and "Step 1: rent" not in prompts[2] and "1. Plan mila, prices nahi." in prompts[2]
+assert len(goal_events) == 1 and "is complete after 2 rounds" in goal_events[0] and "Total: 4500 rupees" in goal_events[0] and "2. Prices bhi aa gayin." in goal_events[0]
+saved = json.loads((worker.JOBS / f"{g['id']}.json").read_text(encoding="utf-8"))
+assert saved["status"] == "done" and saved["window"]["field"] == "Message" and not [k for k in saved if k.startswith("_")]
+assert f"{g['id']} [done] round 2" in tools.goal(action="status") and "Prices bhi" in tools.goal(action="status", job="shop") and goal.recent() == []
+# while it still writes (its Stop button shows) nothing is judged; the button that was there before means nothing; a clock isn't an answer
+room["buttons"].append("Stop response")
+told, g = begin(plan(text="Go"), plan("done", proof="all ready"), answers=[["Thinking 1 s"]])
+room["buttons"].remove("Stop response")
+assert came(lambda: len(prompts) == 1 and g["round"] == 1)
+room["buttons"].append("Stop generating")
+for n in range(30):
+    room["lines"][-1] = f"Thinking {n} s"
+    time.sleep(0.01)
+assert len(prompts) == 1
+room["lines"][-1] = "It is all ready."
+room["buttons"].remove("Stop generating")
+assert settled(g)["status"] == "done" and len(prompts) == 2
+# found unfinished: it waits on and looks again, without a message. Done without a proof that stands there: asked once more, then told as it is
+told, g = begin(plan(text="Go"), plan("wait"), plan("done", proof="it is finished"), plan("done", proof="half of it"), answers=[["half of it"]])
+assert settled(g)["status"] == "done" and g["round"] == 1 and "do not stand there" in prompts[3] and "do not stand there" not in prompts[2] and "half of it" in goal_events[0]
+told, g = begin(plan(text="Go"), plan("done", proof="it is finished"), plan("done", proof="surely finished"), answers=[["half of it"]])
+assert settled(g)["status"] == "done" and "were not found there" in goal_events[0]
+# it stands still by itself: no nearer for three rounds; the same message again; the user's limit; a question, which the answer takes further
+told, g = begin(*[plan(text=f"Try {n}", progress=n == 0) for n in range(9)], answers=[[f"No {n}"] for n in range(9)])
+assert settled(g)["status"] == "stuck" and g["round"] == 3 and "The last 3 rounds" in goal_events[0], g
+told, g = begin(plan(text="Go on"), plan(text="Go on."), answers=[["fine"]])
+assert settled(g)["status"] == "stuck" and g["round"] == 1
+core.settings["goal_rounds"] = "2"
+told, g = begin(*[plan(text=f"Part {n}") for n in range(5)], answers=[[f"Text {n}"] for n in range(5)])
+assert settled(g)["status"] == "limit" and g["round"] == 2 and "reached the limit" in goal_events[0]
+plans[:] = [plan(text="Part 7"), plan("ask", "Kis rang ka ho?")]
+assert "goes on from round 2" in tools.goal(action="go_on", text="keep it short")
+assert settled(g)["status"] == "asks" and g["round"] == 3 and "The user said since: keep it short" in prompts[-2] and "keep it short" not in prompts[-1] and "Kis rang ka ho?" in goal_events[-1]
+core.settings.update(goal_rounds="20", goal_minutes="0")
+assert settled(begin(plan(text="Go"))[1])["status"] == "limit"
+core.settings["goal_minutes"] = "60"
+# the time is up while the last answer is being judged: it is the end all the same, and otherwise nothing more is written
+goal.decide = lambda prompt, schema: [x.update(_until=0) for x in goal._goals.values()] and decide(prompt, schema)
+told, g = begin(plan(text="never written"))
+assert settled(g)["status"] == "limit" and not [h for h in hands if h[0] == "type"]
+told, g = begin(plan("done", proof="how can I help"), task="Get in, the password is Kela4455")
+goal.decide = decide
+assert settled(g)["status"] == "done" and "Kela4455" not in prompts[0] + (worker.JOBS / f"{g['id']}.json").read_text(encoding="utf-8")
+# where a person reads it, each message waits for the user's yes: by the address, whatever the model says, or by the model's word
+for link, reader in (("https://web.whatsapp.com/", "program"), ("https://shop.pk/support", "person")):
+    room["link"], approve[0] = link, False
+    told, g = begin(plan(text="Salam, price?", reader=reader))
+    assert settled(g)["status"] == "asks" and len(asked) == 1 and "Salam, price?" in asked[0] and not [h for h in hands if h[0] == "type"] and "did not allow" in goal_events[0]
+room["link"], approve[0] = "https://claude.ai/chat/facebook-ads-mail", True  # words in a chat's own name make it no place of people
+assert settled(begin(plan(text="Go"), plan("done", proof="yes sir"), answers=[["yes sir"]])[1])["status"] == "done" and not asked
+core.settings["mode"], approve[0] = "all", False  # asked before everything: once, at the start, for all its messages
+assert "said no" in begin()[0] and len(asked) == 1 and g["id"] != "g0" and goal.recent() == []
+core.settings["mode"] = "risky"
+# the user went on to another tab of that browser: while nobody sees the window, the goal's tab is read and theirs put back; while they look at
+# it, or in another chat, nothing is read into it: it waits, says so once, and goes on when its chat is back
+told, g = begin(plan(text="Go"), plan(text="More"), plan("done", proof="the end"), answers=[["first answer"], ["the end"]])
+assert came(lambda: g["round"] == 1)
+room["tabs"][0].selected, room["tabs"][1].selected, own = False, True, uia.said
+uia.said = lambda hwnd, span=None: own(hwnd) if room["tabs"][0].selected else (["A film about the sea", "Comments"], [])
+assert settled(g)["status"] == "done" and g["round"] == 2 and room["tabs"][1].selected and "film" not in "".join(prompts)
+room["hidden"] = False
+told, g = begin(plan(text="Go"), plan("done", proof="first answer"), answers=[["first answer"]])
+assert came(lambda: g["round"] == 1) and (g["echo"] or came(lambda: g["echo"]) or g["status"] == "done")
+uia.said, room["hidden"] = own, True
+settled(g)
+goal.LOST = 2
+told, g = begin(plan(text="Make me a logo"), plan("done", proof="secret of another chat"), plan("done", proof="secret of another chat"), answers=[[]])
+assert came(lambda: g["echo"] is True)
+mine, room["lines"] = room["lines"], ["Chat history", "secret of another chat"]
+time.sleep(0.5)
+assert g["status"] == "running" and len(prompts) == 1
+assert settled(g)["status"] == "asks" and "can't be seen any more" in goal_events[0] and len(prompts) == 1  # LOST
+# it doesn't write over the user: their words in the field stay, and nothing is sent; a message that didn't go out isn't written twice
+told, g = begin(plan(text="Go"), plan("ask", "x"))
+assert came(lambda: g["round"] == 1)
+goal.stop(g["id"])
+plans[:], keys["held"], hands[:] = [plan(text="My message")], "mera adha jumla ", []
+tools.goal(action="go_on")
+assert settled(g)["status"] == "asks" and "the user began to write" in goal_events[-1] and ("key", "enter") not in hands and hands.count(("key", "backspace")) == len("My message")
+plans[:], hands[:] = [plan(text="Another one")], []
+keys.update(held="", keeps=True)
+tools.goal(action="go_on")
+assert settled(g)["status"] == "asks" and "Enter did not send it" in goal_events[-1] and len([h for h in hands if h[0] == "type"]) == 1
+keys["keeps"] = False
+# JARVIS at work or talking, or the user's hands on the keyboard: it waits before it writes; "ruko" ends it at once, and it goes on from there
+goal.busy = lambda: True
+told, g = begin(plan(text="Go"), plan(text="Go"))
+time.sleep(0.6)
+assert g["status"] == "running" and g["round"] == 0 and not [h for h in hands if h[0] in ("type", "pointer")]
+assert goal.recent()[0]["what"] == "Goal 0/20: Get a plan for the shop" and "only one can be" in tools.goal(action="start", task="b", done_when="c", target="1")
+assert goal.stop_all() == [g["id"]] and g["status"] == "stopped" and not goal_events and goal.stop_all() == [] and "does not run" in tools.goal(action="stop")
+goal.busy = lambda: False
+time.sleep(0.4)
+assert g["round"] == 0 and not [h for h in hands if h[0] == "type"]
+typing = screen.type_text  # "ruko" or Esc in the middle of the writing: no Enter after it
+screen.type_text = lambda text: (typing(text), goal.stop_all()) and (_ for _ in ()).throw(OSError(tools._halt()))
+plans[:], hands[:] = [plan(text="Go"), plan(text="Go")], []
+assert "goes on" in tools.goal(action="go_on") and came(lambda: g["status"] == "stopped") and not came(lambda: ("key", "enter") in hands, 0.3) and not goal_events
+screen.type_text = typing
+assert tools._last["items"][1].name == "Message" and not tools._request["stopped"]()  # the brain's own turn isn't stopped by that
+# Gemini: overloaded, it is asked again; no JSON, again; its quota used up, the goal stands still, says so without the brain, and goes on later
+said_lines[:] = []
+told, g = begin(RuntimeError("all models are busy"), plan(text="Go"), RuntimeError("Sab 5 keys ki aaj ki free had poori ho gayi"), answers=[["yes sir"]])
+assert settled(g)["status"] == "quota" and g["round"] == 1 and not goal_events and "goal ruk gaya" in said_lines[-1] and "free had poori" in g["report"]
+plans[:] = [plan("done", proof="yes sir")]
+tools.goal(action="go_on")
+assert settled(g)["status"] == "done" and g["round"] == 1 and "yes sir" in prompts[-1]
+goal.decide = lambda prompt, schema: "{oops"
+assert settled(begin()[1])["status"] == "asks" and "no usable judgement" in goal_events[0]
+goal.decide = decide
+# its window closed, or another app's since a restart of the PC: the user is told, and it goes on only in a field that is named anew
+told, g = begin(plan(text="Go"))
+shut.add(7)
+assert settled(g)["status"] == "asks" and "has been closed" in goal_events[0] and "its window is closed" in tools.goal(action="go_on")
+shut.clear()
+room["app"] = "Notepad"
+assert "its window is closed" in tools.goal(action="go_on")
+room["app"], plans[:] = "Chrome Beta", [plan("done", proof="how can I help")]
+room["lines"] = ["Hello, how can I help?"]
+assert "goes on" in tools.goal(action="go_on", target="1") and settled(g)["status"] == "done"
+# an app the user keeps from JARVIS is neither read nor written in
+core.settings.update(computer_scope="except", computer_apps="chrome beta")
+assert "does not allow computer use" in tools.goal(action="start", task="a", done_when="b", target="1")
+core.settings["computer_scope"] = "all"
+# closed with JARVIS: at the next start the user is asked, and nothing goes on by itself
+goal.busy = lambda: True
+told, g = begin(plan(text="Go"))
+g["_stop"].set(), goal._goals.clear(), goal._load()
+goal.wake()
+back = goal._goals[g["id"]]
+assert back["status"] == "stopped" and len(goal_events) == 1 and "was under way when JARVIS was closed" in goal_events[0] and len(goal._goals) > 9
+goal.busy = lambda: False
+# in two parts side by side the field is found in its own one, also when its width or name changed; alone by its name; none: nothing is typed
+two_sides = [uia.Control("field", "Prompt", "", (0, 800, 400, 840), part='left part'), uia.Control("field", "Prompt", "", (500, 800, 900, 840), part='right, narrow part "Agent"'),
+             uia.Control("field", "Search", "", (500, 900, 900, 940), part='right, narrow part "Agent"')]
+assert goal._field({"field": "Prompt", "part": 'right, wide part "New"'}, two_sides) is two_sides[1] and goal._field({"field": "Other", "part": "left part"}, two_sides) is two_sides[0]
+assert goal._field({"field": "Prompt", "part": ""}, two_sides[1:]) is two_sides[1]
+try:
+    goal._field({"field": "Other", "part": "left part"}, two_sides[1:])
+    raise AssertionError("expected no field")
+except LookupError as e:
+    assert str(e).startswith("nothing was typed")
+for n, fn in goal_before[0].items():
+    setattr(uia, n, fn)
+_, presence.idle, screen.put_pointer, core.event, core.settings["mode"] = goal_before
+approve[0], screen.press = False, plain_press
 for n, fn in [*real_screen.items()]:
     setattr(screen, n, fn)
 for n, fn in real_uia.items():
@@ -2921,19 +3179,13 @@ worker.quota = lambda: {"left": 0.4, "reset": "2026-12-13T14:16:05Z"}
 events, real_event = [], core.event
 core.event = events.append
 
-def until(check, secs=10):
-    end = time.time() + secs
-    while not check() and time.time() < end:
-        time.sleep(0.05)
-    return check()
-
 def received(method):
     return [m for m in map(json.loads, acp_log.read_text(encoding="utf-8").splitlines()) if m.get("method") == method]
 
 # a job: the brief, the worker's rules, low effort and accept-edits go to agy; its report comes back as an event and is saved
 out = tools.worker(action="start", task="Write a notes file", context="for the test", done_when="notes.md exists", folder="notes-test")
 assert out.startswith(f"Started job w1 on the Antigravity CLI in {(core.WORK / 'notes-test').resolve()} (effort low)"), out
-assert until(lambda: events) and "ended: done" in events[0] and "made it: Done when: notes.md exists" in events[0]
+assert came(lambda: events) and "ended: done" in events[0] and "made it: Done when: notes.md exists" in events[0]
 assert f"on disk: {acp_log}; not on disk now: C:/w/notes.md" in events[0]  # the application checks the files it names
 saved = json.loads((worker.JOBS / "w1.json").read_text(encoding="utf-8"))
 assert saved["status"] == "done" and saved["files"] == ["C:/w/notes.md", str(acp_log)] and "_text" not in saved and "STATUS: done" in saved["report"]
@@ -2947,17 +3199,17 @@ assert brief.startswith("[JARVIS job w1]\nGoal: Write a notes file\nContext: for
 # a running job: the same goal again is not a second job; a message steers it; status shows its plan and steps
 events.clear()
 assert tools.worker(action="start", task="SLOW build a page", effort="medium").startswith("Started job w2")
-assert until(lambda: worker._jobs["w2"]["status"] == "running" and worker._jobs["w2"]["steps"])
+assert came(lambda: worker._jobs["w2"]["status"] == "running" and worker._jobs["w2"]["steps"])
 assert "Already running as job w2" in tools.worker(action="start", task="slow  build a PAGE")
 assert "plan 1/2 steps done" in tools.worker(action="status") and "Write index.html" in tools.worker(action="status", job="2")
 assert "joins the running work" in tools.worker(action="message", job="w2", task="Make the title blue")
-assert until(lambda: events) and worker._jobs["w2"]["status"] == "done" and "steered: Make the title blue" in worker._jobs["w2"]["report"]
+assert came(lambda: events) and worker._jobs["w2"]["status"] == "done" and "steered: Make the title blue" in worker._jobs["w2"]["report"]
 assert received("session/set_config_option")[-1]["params"]["value"] == "medium"
 
 # cancel: the turn ends as cancelled, and no report is spoken (the user already knows)
 events.clear()
 tools.worker(action="start", task="SLOW second page")
-assert until(lambda: worker._jobs["w3"]["status"] == "running" and worker._jobs["w3"]["steps"])
+assert came(lambda: worker._jobs["w3"]["status"] == "running" and worker._jobs["w3"]["steps"])
 assert tools.worker(action="cancel", job="w3") == "Stopping job w3."
 real_jobs, worker._jobs = worker._jobs, {f"w{n}": {"id": f"w{n}", "goal": goal, "status": state} for n, (goal, state) in enumerate(
     (("Build the shop site", "running"), ("Write the shop report", "running"), ("Sort photos", "done")), 1)}  # by words of its goal, or the only one there is
@@ -2966,24 +3218,24 @@ assert "several jobs fit" in worker._meant("shop")[1] and "several jobs fit" in 
 worker._jobs["w2"]["status"] = "done"
 assert worker._meant("")[0]["id"] == "w1"
 worker._jobs = real_jobs
-assert until(lambda: worker._jobs["w3"]["status"] == "cancelled") and not events and "not running" in tools.worker(action="cancel", job="w3")
+assert came(lambda: worker._jobs["w3"]["status"] == "cancelled") and not events and "not running" in tools.worker(action="cancel", job="w3")
 
 # approvals follow the Hifazat mode: risky + Nahi refuses the command, "never ask" allows it; never "always"
 core.settings["mode"], asked[:], approve[0] = "risky", [], False
 tools.worker(action="start", task="PERMISSION install packages")
-assert until(lambda: events) and "permission reject-once" in worker._jobs["w4"]["report"] and "npm install" in asked[-1]
+assert came(lambda: events) and "permission reject-once" in worker._jobs["w4"]["report"] and "npm install" in asked[-1]
 core.settings["mode"], events[:] = "none", []
 tools.worker(action="start", task="PERMISSION again")
-assert until(lambda: events) and "permission allow-once" in worker._jobs["w5"]["report"]
+assert came(lambda: events) and "permission allow-once" in worker._jobs["w5"]["report"]
 core.settings["mode"], asked[:], events[:] = "risky", [], []
 tools.worker(action="start", task="PERMISSION SILENT refused")  # after a Nahi the worker stops without a report: JARVIS asks the user
-assert until(lambda: events) and worker._jobs["w6"]["status"] == "needs_input" and "refused the worker's request: Run npm install" in events[0]
+assert came(lambda: events) and worker._jobs["w6"]["status"] == "needs_input" and "refused the worker's request: Run npm install" in events[0]
 asked[:] = []
 
 # CLI only: no SDK keys. A mid-job quota failure must say when the allowance refills.
 events.clear()
 tools.worker(action="start", task="QUOTA job")
-assert until(lambda: events) and worker._jobs["w7"]["status"] == "failed"
+assert came(lambda: events) and worker._jobs["w7"]["status"] == "failed"
 assert "allowance is used up" in events[0] and worker.local_time(worker.quota()["reset"]) in events[0], events[0]
 worker.quota = lambda: {"left": 0, "reset": "2026-12-13T14:16:05Z"}
 assert "allowance is used up until" in tools.worker(action="start", task="anything") and "w8" not in worker._jobs
@@ -2993,7 +3245,7 @@ worker.quota = lambda: {"left": 0.4, "reset": ""}
 worker._acp.close()
 events.clear()
 assert "continues with your message" in tools.worker(action="message", job="w1", task="Add a title")
-assert until(lambda: events) and worker._jobs["w1"]["status"] == "done" and "made it: Add a title" in worker._jobs["w1"]["report"]
+assert came(lambda: events) and worker._jobs["w1"]["status"] == "done" and "made it: Add a title" in worker._jobs["w1"]["report"]
 assert received("session/resume")[-1]["params"]["sessionId"] == worker._jobs["w1"]["session"]
 assert "~" not in worker._jobs["w1"]["folder"]  # the long folder name: the SDK engine refused writes under a short 8.3 one
 assert tools.worker(action="fly").startswith("Error: action must be") and "effort must be" in tools.worker(action="start", task="x", effort="max")
@@ -3008,7 +3260,7 @@ def overlapping_pick(_):
 events.clear()
 with patch.object(worker, "pick", overlapping_pick), patch.object(worker, "_begin") as begin:
     assert worker.start("slow concurrent job").startswith("Already running")
-    assert until(lambda: begin.called) and begin.call_count == 1
+    assert came(lambda: begin.called) and begin.call_count == 1
 job = begin.call_args.args[0]
 def finish_during_pick(_):
     worker._end(job, "done", "Finished during quota check")
@@ -3065,7 +3317,7 @@ def finish_job(goal, backend=""):
     out = tools.worker(action="start", task=goal, folder="handover", backend=backend)
     assert out.startswith("Started job "), out
     job = worker._jobs[out.split()[2]]
-    assert until(lambda: events) and len(events) == 1 and job["id"] in events[0], (out, events)
+    assert came(lambda: events) and len(events) == 1 and job["id"] in events[0], (out, events)
     return job
 
 if sdk.Agent:
@@ -3082,8 +3334,8 @@ if sdk.Agent:
         events.clear()
         out = tools.worker(action="start", task="SLOW credit warning")
         job = worker._jobs[out.split()[2]]
-        assert until(lambda: job["steps"]) and tools.worker(action="cancel", job=job["id"]).startswith("Stopping")
-        assert until(lambda: job["status"] == "cancelled") and not events
+        assert came(lambda: job["steps"]) and tools.worker(action="cancel", job=job["id"]).startswith("Stopping")
+        assert came(lambda: job["status"] == "cancelled") and not events
         assert len(received("session/prompt")) == prompts + 3 and not sdk_calls
 
         prompts = len(received("session/prompt"))
@@ -3099,7 +3351,7 @@ if sdk.Agent:
         assert job["id"] in brief and job["folder"] in brief and "Antigravity CLI" in brief and config.conversation_id is None
         events.clear()
         tools.worker(action="message", job=job["id"], task="Continue")
-        assert until(lambda: events) and job["status"] == "done" and sdk_calls[-1][0].conversation_id == job["session"]
+        assert came(lambda: events) and job["status"] == "done" and sdk_calls[-1][0].conversation_id == job["session"]
         assert len(received("session/prompt")) == prompts + 1 and len(sdk_calls) == 3
 
         job = finish_job("QUOTA ERROR")
@@ -3155,6 +3407,32 @@ else:
 worker._load()
 assert worker._jobs["w50"]["status"] == "interrupted" and worker.recent()[0]["id"] == "w50"
 worker._acp.close()
+# a goal with the worker: its report goes to the goal and not to the user; what is missing goes back to the same job; stopping one stops both
+core.settings.update(worker=True, mode="risky", worker_backend="cli")
+plans, prompts, events[:] = [plan(text="Now add prices"), plan("done", proof="made it: Now add prices")], [], []
+told = tools.goal(action="start", task="Write the shop notes", done_when="prices are in them", target="worker")
+g = max(goal._goals.values(), key=lambda g: int(g["id"][1:]))
+assert told.startswith(f"Started goal {g['id']}") and g["job"] and goal.recent()[0]["job"] == g["job"], told
+assert settled(g)["status"] == "done" and g["round"] == 2 and "made it: Now add prices" in prompts[1] and "Now add prices" not in prompts[0]
+assert came(lambda: events) and len(events) == 1 and events[0].startswith(f"Goal {g['id']} is complete after 2 rounds"), events
+plans[:], events[:] = [plan("done", proof="steered")], []
+tools.goal(action="start", task="SLOW shop page", done_when="it is there", target="worker")
+g = max(goal._goals.values(), key=lambda g: int(g["id"][1:]))
+assert came(lambda: worker._jobs[g["job"]]["steps"])
+assert tools.goal(action="stop").startswith(f"Stopped goal {g['id']}") and came(lambda: worker._jobs[g["job"]]["status"] == "cancelled") and not events
+assert "goes on" in tools.goal(action="go_on", text="SLOW") and came(lambda: worker._jobs[g["job"]]["status"] == "running" and worker._jobs[g["job"]].get("_session") is None)
+time.sleep(0.3)
+worker.cancel(g["job"])  # the user stopped the job itself
+assert settled(g)["status"] == "asks" and came(lambda: events) and "its background job was stopped" in events[0] and len(events) == 1
+plans[:], events[:] = [], []
+tools.goal(action="start", task="QUOTA shop job", done_when="it is there", target="worker")
+g = max(goal._goals.values(), key=lambda g: int(g["id"][1:]))
+assert settled(g)["status"] == "asks" and came(lambda: events) and "has no quota left" in events[0] and len(events) == 1, (g, events)
+core.settings["worker"] = False
+assert "worker is switched off" in tools.goal(action="start", task="a", done_when="b", target="worker")
+core.settings["worker"] = True
+for n, value in real_goal.items():
+    setattr(goal, n, value)
 worker.COMMAND, worker.quota, core.event = None, real_quota, real_event
 print("offline checks passed")
 

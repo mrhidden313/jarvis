@@ -3,7 +3,7 @@ import base64, itertools, json, os, queue, re, statistics, threading, time
 from collections import deque
 from pathlib import Path
 import webview
-from jarvis import aware, bar, core, echo, history, hotkey, notes, presence, reminders, tools, turn, uia, vad, voice, worker
+from jarvis import aware, bar, core, echo, goal, history, hotkey, notes, presence, reminders, tools, turn, uia, vad, voice, worker
 from jarvis.agent import Agent
 
 HEARD = core.ROOT / "heard"
@@ -65,6 +65,9 @@ class Api:
         self._escape = hotkey.Escape(self._emergency)
         tools.overlay.aside = self._hands
         tools.listening, tools.private = self._held.is_set, self.private
+        goal.decide = lambda prompt, schema: self._agent.review(prompt, schema, "goal")
+        # a goal takes the keyboard for its next message only while JARVIS is free and the user speaks neither to it nor into another app
+        goal.busy = lambda: not self._quiet.is_set() or self._ptt[0] or self._held.is_set() or self._in_call()
         self._aware = aware.Aware(self._remark, lambda prompt, schema: self._agent.review(prompt, schema, "aware"))
         threading.Thread(target=self._watch, daemon=True).start()
         threading.Thread(target=self._worker, daemon=True).start()
@@ -83,6 +86,7 @@ class Api:
                 core.log("mic", "Mute pehle se laga hai: mic band. Unmute dabane par sunega")
         if error := self.hotkey()["error"]:
             core.log("err", f"Global shortcut: {error}")
+        goal.wake()
 
     def send(self, text, kind="user"):
         """A message from the user. kind "unclear": heard badly, so it is no yes to a question, and nothing is done on it before one."""
@@ -97,6 +101,8 @@ class Api:
             self._hushed = self._turn
             self._skip()
             return
+        if voice.is_stop(text) or voice.stops_first(text) and self._quiet.is_set():  # while JARVIS itself does nothing, "ruko, ..." means the goal
+            goal.stop_all()
         if voice.is_stop(text) or voice.hushes(text) and self._line:  # "ruko", "bas karo", "stop": nothing new to do
             self._stop()
             self._note(text)
@@ -126,9 +132,11 @@ class Api:
 
     # What runs, and ending one thing or all of it (Settings > Rokna, "sab kaam rok do", Esc)
     def running(self):
-        """[{id, what}]: the task at hand, the background jobs, the downloads."""
+        """[{id, what}]: the task at hand, the goals, the background jobs, the downloads."""
+        goals = goal.recent()
         now = [{"id": "now", "what": self._task}] if self._task and self._working == self._turn and not self._quiet.is_set() else []
-        return (now + [{"id": j["id"], "what": j["goal"]} for j in worker.recent() if j["status"] in worker.LIVE]
+        return (now + [{"id": g["id"], "what": g["what"]} for g in goals]
+                + [{"id": j["id"], "what": j["goal"]} for j in worker.recent() if j["status"] in worker.LIVE and j["id"] not in [g["job"] for g in goals]]
                 + [{"id": f"#{n}", "what": f"Download: {j['title']}"} for n, j in list(tools._jobs.items()) if j["state"] == "downloading"])
 
     def stop_one(self, key):
@@ -137,11 +145,13 @@ class Api:
             self._stop()
         elif key.startswith("#"):
             tools._jobs[int(key[1:])]["stop"].set()
+        elif key.startswith("g"):
+            goal.stop(key)
         else:
             worker.cancel(key)
 
     def stop_all(self):
-        """The voice, the task, every background job and download. What they have done by then stays done."""
+        """The voice, the task, every goal, background job and download. What they have done by then stays done."""
         ended = self.running()
         self._stop()
         for job in ended:
@@ -162,6 +172,7 @@ class Api:
     def _emergency(self):
         core.log("mic", "Esc: emergency stop, mouse aur keyboard chhor diye")
         self._stop()
+        goal.stop_all()
         tools.overlay.hide()
         core.emit("message", role="note", text="🛑 Esc: JARVIS ne mouse aur keyboard foran chhor diye. Jo ho chuka tha woh wapas nahi hota.")
 
@@ -276,6 +287,7 @@ class Api:
     def _bar_stop(self):
         core.log("mic", "Mini bar: Stop dabaya")
         self._stop()
+        goal.stop_all()
 
     def _bar_mic(self, press):
         self.ptt(press == "down", int(time.time() * 1000), "Mini bar ka mic")
@@ -302,7 +314,7 @@ class Api:
         core.give(key, value, keep)
 
     def _tell_bar(self):
-        job = next((f"Kaam{f' {j['done']}/{j['total']}' if j['total'] else ''}: {j['step'] or j['goal']}"
+        job = next((g["what"] for g in goal.recent()), "") or next((f"Kaam{f' {j['done']}/{j['total']}' if j['total'] else ''}: {j['step'] or j['goal']}"
                     for j in worker.recent() if j["status"] in worker.LIVE), "") or tools.downloading()
         self._bar.tell(hands=core.settings["handsfree"], muted=self._muted, woman=core.settings["voice"] == "female", job=job,
                        key=hotkey.label(core.settings["hotkey"]) if core.settings["hotkey_on"] else "")
@@ -486,7 +498,7 @@ class Api:
                 self._aware.off()
         if key == "history_keep":
             self._prune()
-        if key.startswith("history") or key in ("interrupt", "wake", "computer_scope", "computer_ask"):
+        if key.startswith("history") or key in ("interrupt", "wake", "computer_scope", "computer_ask", "goal_rounds", "goal_minutes"):
             core.log("sys", f"{key}: {value}")
         if key.startswith("bar"):  # bar_at: None puts it back where it started
             self._bar.refresh()

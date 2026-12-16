@@ -68,6 +68,11 @@ def cursor():
     return p.x, p.y
 
 
+def put_pointer(at):
+    """Back to where cursor() found it, also once the work has been stopped."""
+    user32.SetCursorPos(*at)
+
+
 def move(x, y):
     """x, y: 0-1 fractions of the whole desktop."""
     _send(_mouse(MOVE, x, y))

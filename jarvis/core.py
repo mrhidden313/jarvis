@@ -71,6 +71,7 @@ if LOG.exists() and LOG.stat().st_size > 2_000_000:
 # it was and knows the latest ones by name; history_keep: months after which they are deleted, 0 = never. private: nothing is kept of what is said now.
 # interrupt: JARVIS falls silent when the user talks over it; off = only a stop word ends its talk. wake: when hands-free needs to hear "Jarvis" in
 # a sentence: never, talking = while JARVIS talks or works, always.
+# goals: staying at a task in rounds until it is complete (goal.py); goal_rounds, goal_minutes: after so many it stops and asks whether to go on.
 # computer_scope: where the mouse and keyboard may be used: all apps, only the ones in computer_apps, all except those. computer_ask: before which steps
 # of it to ask: mode = as mode says, send = always before sending, paying and deleting, all = before each.
 settings = ({"voice": "male", "mode": "risky", "handsfree": False, "name": os.environ.get("USERNAME", ""),
@@ -82,7 +83,7 @@ settings = ({"voice": "male", "mode": "risky", "handsfree": False, "name": os.en
              "aware": False, "aware_pause": 0, "aware_from": "23:00", "aware_to": "07:00", "aware_skip": "", "aware_often": "60", "aware_limit": "4",
              "aware_brief": False, "aware_window": False, "aware_apps": "", "aware_cloud": False, "aware_keep": False,
              "history": True, "history_search": True, "history_recall": True, "history_keep": "0", "private": False,
-             "interrupt": True, "wake": "never", "computer_scope": "all", "computer_apps": "", "computer_ask": "mode"}
+             "interrupt": True, "wake": "never", "goals": True, "goal_rounds": "20", "goal_minutes": "60", "computer_scope": "all", "computer_apps": "", "computer_ask": "mode"}
             | (json.loads(SETTINGS.read_text(encoding="utf-8")) if SETTINGS.exists() else {}))
 
 

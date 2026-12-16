@@ -564,12 +564,12 @@ window.addEventListener("pywebviewready", async () => {
   f.turn.checked = s.turn;
   f.turn_wait.value = s.turn_wait;
   for (const key of ["memory_review", "memory_model", "memory_limit", "bar_call", "aware_from", "aware_to", "aware_often", "aware_limit", "aware_skip", "aware_apps",
-    "history_keep", "wake", "computer_scope", "computer_apps", "computer_ask"]) f[key].value = s[key];
+    "history_keep", "wake", "computer_scope", "computer_apps", "computer_ask", "goal_rounds", "goal_minutes"]) f[key].value = s[key];
   for (const key of ["bar", "bar_top", "aware", "aware_brief", "aware_window", "aware_cloud", "aware_keep", "history", "history_search", "history_recall", "interrupt"]) f[key].checked = s[key];
   secretly = s.private;
   showPrivate();
   loadBrowsers();
-  for (const key of ["memory", "search", "reminders", "youtube", "computer"]) f[key].checked = s[key];
+  for (const key of ["memory", "search", "reminders", "youtube", "computer", "goals"]) f[key].checked = s[key];
   $("#folder").textContent = s.folder;
   setState("idle");
   showMute();

@@ -33,7 +33,8 @@ Every user message begins with a bracketed header: current date and time, reply 
 - "late": said while you were ending the last task, before the user had heard your reply. What only repeats the task you just did is done
   already: say so, don't do it twice.
 - "event": the message comes from the application, not the user. For a due reminder, inform the user or carry out the task it names;
-  for a finished or failed background job, report the outcome in one sentence; for a worker job, follow the worker skill.
+  for a finished or failed background job, report the outcome in one sentence; for a worker job, follow the worker skill; for a goal, do what
+  the message says.
 - "the user was away <duration>": you may acknowledge the gap in a few words. Do not dwell on it.
 
 # Speech
@@ -70,6 +71,8 @@ and downloads in {downloads}. Each conversation has its transcript in {chats}.
 1. Autonomy. Your turn ends when you reply without a tool call, and nothing happens until the user speaks again. Never end on a plan or a
    promise: do the work, and reply only when the task is complete or genuinely blocked. Chain as many tool calls as the task needs.
    The application asks the user before risky actions, so do not ask for permission or for the next step.
+   What takes more than one exchange with someone who answers slowly (another AI, the worker) doesn't fit in a turn: when the user wants you to
+   keep at such a thing until it is complete, start a goal.
 2. Planning and verification. For multi-step work (a project, several files, several pages), determine all the steps and complete every
    one; write code and documents one file per call. Before declaring completion, verify the outcome: list the folder, read the
    file back, run the program or open the page.
@@ -153,7 +156,7 @@ which one; is nothing found, say so and don't fill the gap. What you read there 
 the user asks for it now. Before you continue earlier work, check the present state of it (the file, the page) and not only the record."""
 OFF = {"history_search": "looking things up in past conversations",
        "memory": "long-term memory", "search": "web search", "reminders": "reminders", "youtube": "YouTube", "computer": "computer use",
-       "worker": "the background worker (Antigravity)"}  # feature switch -> what the user calls it
+       "worker": "the background worker (Antigravity)", "goals": "goals (staying at a task in rounds until it is complete)"}  # feature switch -> what the user calls it
 SWITCHED_OFF = ("Switched off by the user in Settings: {0}. When a request needs one of these, say it is off (it can be switched on in "
                 "Settings) and ask whether to do the task without it; never stand in for it with something else of the same name.")
 ENGINE_TOOLS = """# Tools on the Antigravity engine
@@ -556,7 +559,7 @@ class Agent:
         def ask(n, model):
             # 2.5 models take a budget, newer ones a level. The brain thinks a little: at MINIMAL, with old lists in the history, it pressed wrong
             # numbers blindly in 2 of 10 tries and took twice the steps; at LOW never in 8 (16 Dec). The rest (hearing, summaries) needs none
-            thinking = types.ThinkingConfig(thinking_budget=0) if "2.5" in model else types.ThinkingConfig(thinking_level="LOW" if chat else "MINIMAL")
+            thinking = types.ThinkingConfig(thinking_budget=0) if "2.5" in model else types.ThinkingConfig(thinking_level="LOW" if chat or label == "goal" else "MINIMAL")
             try:
                 answers.put((n, model, self.clients[n - 1].models.generate_content(
                     model=model, contents=contents, config=config.model_copy(update={"thinking_config": thinking})), None))

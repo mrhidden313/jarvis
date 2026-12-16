@@ -1,5 +1,5 @@
 """JARVIS's tools. Gemini (and the local model) read each docstring and the type hints as the tool's description."""
-import difflib, fnmatch, functools, glob, io, json, mimetypes, os, re, shutil, subprocess, threading, time, urllib.error, urllib.parse, urllib.request, zipfile
+import contextlib, difflib, fnmatch, functools, glob, io, json, mimetypes, os, re, shutil, subprocess, threading, time, urllib.error, urllib.parse, urllib.request, zipfile
 from collections import Counter
 from pathlib import Path
 from urllib.parse import quote_plus, unquote, urlparse
@@ -59,7 +59,7 @@ def resolve(path):
 # what a tool call may do on words that were heard badly: look. Everything else waits for the user's yes (meant)
 LOOKS = {"list_folder", "read_file", "find_files", "web_search", "screenshot", "history", "say"}
 LOOK_ACTIONS = {"computer": {"windows", "look", "wait"}, "browser": {"read", "screenshot", "images"}, "memory": {"recall"}, "reminder": {"list"},
-                "youtube": {"search", "downloads", "playing"}, "worker": {"status"}, "volume": {""}}
+                "youtube": {"search", "downloads", "playing"}, "worker": {"status"}, "goal": {"status", "stop"}, "volume": {""}}
 
 MISHEARD = "Nothing was done: the user's words were heard badly, and they did not confirm them. Call no more tools; ask in one short sentence what they said."
 UNCLEAR = " [heard badly: some words may be missing or wrong. Leave it aside if it doesn't fit the task, or ask]"  # added to words that join a task
@@ -91,6 +91,11 @@ def note_urls(text):
         del _seen_urls[next(iter(_seen_urls))]
 
 
+# one at a time at the mouse, the keyboard and the order of the windows: a step of the brain's turn, or a goal in the background (goal.py)
+hands = threading.RLock()
+AT_SCREEN = {"computer", "open_chrome", "youtube", "screenshot"}
+
+
 def tool(fn):
     """Show every call and its result in the live log; errors go back to Gemini as text so it can react."""
     words = [name for name, kind in fn.__annotations__.items() if kind is str]
@@ -109,7 +114,8 @@ def tool(fn):
             # a saved secret goes nowhere but into the field it is for (computer and browser see to that themselves), unless the user says so
             own = fn.__name__ in ("memory", "say") or fn.__name__ in ("computer", "browser") and kwargs.get("action") == "type"
             sent = [] if own else core.secrets_in(" ".join(map(str, [*args, *kwargs.values()])))
-            out = MISHEARD if not meant(fn.__name__, kwargs) else fn(*args, **kwargs) if not sent or core.confirm(f"Aap ka saved secret '{sent[0]}' yahan ja raha hai: {fn.__name__}. Jaane dun?", voice=True) else NO
+            with hands if fn.__name__ in AT_SCREEN else contextlib.nullcontext():
+                out = MISHEARD if not meant(fn.__name__, kwargs) else fn(*args, **kwargs) if not sent or core.confirm(f"Aap ka saved secret '{sent[0]}' yahan ja raha hai: {fn.__name__}. Jaane dun?", voice=True) else NO
         except Exception as e:
             out = f"Error: {e}"
         out = core.hide(out)  # the model never learns a saved password, so it can't tell it either
@@ -337,8 +343,9 @@ def hear(text, stopped=lambda: False, spoke=lambda: False, unclear=False):
     """A new message of the user: its links are real ones, and the browser and profile it names hold for this turn. stopped: whether the user
     has ended this turn; spoke: whether they said something that the brain hasn't been told yet; unclear: whether it was heard badly (meant)."""
     note_urls(text)
-    _request.update(typed=set(), words=text.replace(UNCLEAR, ""), profile="", kept=False, stopped=stopped, spoke=spoke, computer=bool(core.settings["computer"]),
-                    heard=None if unclear or UNCLEAR in text else True)
+    with hands:  # a goal that is writing right now has its own in there for that moment (put)
+        _request.update(typed=set(), words=text.replace(UNCLEAR, ""), profile="", kept=False, stopped=stopped, spoke=spoke, computer=bool(core.settings["computer"]),
+                        heard=None if unclear or UNCLEAR in text else True)
 
 
 def _halt():
@@ -1563,11 +1570,11 @@ def _squash(text):
 SEARCH_BOX = re.compile(r"\W*(search|find|address and search|تلاش|खोज)", re.I)  # how the name of one starts
 
 
-def _write(text, enter, secret, clear=False, name="", aimed=None):
+def _write(text, enter, secret, clear=False, name="", aimed=None, alone=False):
     """Type where the keyboard is, and read the field to see that the text got there; Enter is pressed only then. Returns the sentence that
     says so. Raises LookupError when it didn't, so that nothing is called sent that wasn't (the user, 15 Dec: "it lied three times").
     clear: what the field holds is selected first, so that the text replaces it. name: the saved secret in the text: the user is asked
-    first when this is no place for it."""
+    first when this is no place for it. alone: when the field turns out to hold words of the user's own as well, the text is taken out again."""
     hwnd = _last["window"].hwnd
     if text.endswith("\n"):
         text, enter = text.rstrip("\n"), True
@@ -1613,6 +1620,10 @@ def _write(text, enter, secret, clear=False, name="", aimed=None):
         elif time.time() > end:
             says = "" if secret else f' It says "{" ".join((now or "").split())[-80:]}".'
             raise LookupError(f"the text did NOT arrive in {place.there}.{says} " + ("Enter was not pressed: nothing was sent. " if enter else "") + "Look before you try again")
+    if alone and sure and _squash(now) != _squash(text):
+        for _ in text:
+            screen.press("backspace")
+        raise LookupError(f"nothing was sent: {place.there} holds words that the user began to write there")
     where = f" into {place.there}" if place.kind else ""
     unread = ("A password field doesn't give its text back; what the window shows next tells whether it was right." if place.kind == "password field" else
               "Whether it was taken can't be read: look with a question before you report it.")
@@ -1645,6 +1656,39 @@ def _write(text, enter, secret, clear=False, name="", aimed=None):
             return f"Typed {len(text)} characters{where}, pressed Enter, and the field has let go of them.{held}"
     return (f"Typed {len(text)} characters{where} and pressed Enter, but the field still holds them. In a search or a document that is normal; "
             f"a message has NOT been sent.{held}")
+
+
+def put(window, aim, text, stopped):
+    """For a goal in the background (goal.py): write this into a field of the window and press Enter, by the same way and with the same checks as
+    computer type, then give the user their own window and pointer back. aim: called when the window is in front; returns its controls, its texts,
+    whether the page could be read, and the field. Raises LookupError when it isn't certain that the text went out."""
+    with hands:
+        last, request, pointer, theirs = dict(_last), dict(_request), screen.cursor(), uia.foreground()
+        present = presence.idle() < AWAY
+        _request.update(typed=set(), words="", stopped=stopped, spoke=lambda: False, computer=True, heard=True)
+        overlay.show(f"Goal: {text}")
+        try:
+            if not (uia.activate(window.hwnd) and uia.in_front(window.hwnd)):
+                raise LookupError(f"nothing was typed: {window} can't be brought to the front")
+            acts, reads, page, field = aim()
+            _know(window, dict(enumerate(acts, 1)), reads, page)
+            screen.click(*_point(str(next(n for n, c in _last["items"].items() if c is field)))[:2])
+            time.sleep(0.2)
+            out = _write(text, True, False, aimed=field, alone=True)
+            core.log("tool", f"goal: {out}")
+            if "still holds them" in out:
+                raise LookupError(f"Enter did not send it: the text still stands in {field.there}")
+        finally:
+            for mine, before in ((_last, last), (_request, request)):
+                mine.clear()
+                mine.update(before)
+            overlay.hide()
+            screen.put_pointer(pointer)
+            if present and theirs and theirs != window.hwnd:
+                uia.activate(theirs)
+
+
+AWAY = 60  # seconds without mouse and keyboard after which nobody misses their window in front
 
 
 def _newest_files():
@@ -2145,10 +2189,34 @@ def worker(action: str, task: str = "", job: str = "", context: str = "", done_w
     return "Error: action must be start, message, cancel or status."
 
 
+@tool
+def goal(action: str, task: str = "", done_when: str = "", target: str = "", text: str = "", job: str = "") -> str:
+    """Stay at something in rounds, in the background, until it is complete: the application writes, waits for the whole answer, judges it by the goal
+    and writes the next thing, again and again, while you are free to talk. Use it when the user wants you to keep at something to the end, to go on
+    asking and answering, or to stay in a loop with another AI or with your worker. A single message or a single job is no goal.
+    start: task = the outcome the user wants, with every fact and wish they gave, in one to four sentences; done_when = what will show that it is
+    complete (not said, and not clear from their words: first ask them in one question); target = the number of the field to write in, from your last
+    look at that window, or the word worker for files, code and programs. Type nothing there yourself: the first message is made from the task.
+    go_on: after it stopped, asked or reached its limit; text = the user's answer or new wish (one that runs takes it along); target = the field's
+    new number, only if its window had to be opened again. stop: it halts, and can go on later. status: how far it is.
+    job = its id or words of it; not needed while there is only one. You get a message when it is complete or needs the user: until then don't check
+    on it, and leave its window alone."""
+    from . import goal as goals  # it uses this module
+    if action == "start":
+        return goals.start(task, done_when, target)
+    if action == "go_on":
+        return goals.go_on(job, text, target)
+    if action == "stop":
+        return goals.stop(job)
+    if action == "status":
+        return goals.report(job)
+    return "Error: action must be start, go_on, stop or status."
+
+
 ALL = [list_folder, read_file, write_file, edit_file, find_files, open_item, open_chrome, web_search, download, youtube, browser, screenshot, computer,
-       volume, run_command, memory, history, reminder, worker, say, quiet_time]
+       volume, run_command, memory, history, reminder, worker, goal, say, quiet_time]
 FEATURES = {"memory": "memory", "web_search": "search", "reminder": "reminders", "youtube": "youtube", "computer": "computer",
-            "worker": "worker", "quiet_time": "aware", "history": "history_search"}  # tool -> its switch
+            "worker": "worker", "goal": "goals", "quiet_time": "aware", "history": "history_search"}  # tool -> its switch
 
 
 def active():

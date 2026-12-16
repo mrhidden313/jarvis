@@ -871,6 +871,68 @@ AADHI BAAT, SHAK, AUR DOOSRI APP KA MIC              USER KA HUKM
 [ ] D. Dictation ke dauran F9 daba kar ek sawal poochein.
 
 
+GOAL MODE (kaam aakhir tak)                           USER KA HUKM
+----------------------------------------------------------------------
+    HAAL (16 Dec 2026 raat) — Ban gaya. User ka test baqi (17 Dec, quota
+    aane par). Asli Gemini ke sath abhi nahi chala.
+    Ek jumla: aap goal dein, aur JARVIS peeche us par laga rahe: output
+    ka intezar, parhna, goal se tolna, agla input dena, phir dobara, jab
+    tak goal mukammal na ho.
+    Kyun nahi ho pata tha (16 Dec 17:51): JARVIS ek jawab mein ek dafa
+    kaam karta tha aur ruk jata tha.
+
+  Kaise chalta hai
+    1. Goal: kya chahiye, aur "mukammal" ki nishani kya hai. Nishani na
+       ho to shuru hi nahi hota: dimagh pehle ek sawal poochta hai.
+    2. Kahan: (a) kisi app ya site ki chat (khana, window ka hissa aur
+       tab yaad rehta hai), ya (b) background worker (files, code).
+    3. Intezar muft: code khud parhta hai (3 s, chhupi window 6 s) jab
+       tak matn 4 s na thehre aur "Stop" button na jaye. 3 minute kuch
+       na aaye to dimagh se raaye.
+    4. Phir Gemini ki EK call: naya jawab + goal + ab tak ke note =
+       agla message / mukammal / user chahiye / abhi adhoora hai.
+    5. Likhna tab, jab JARVIS farigh ho, user na bol raha ho aur us ke
+       haath 2 s se ruke hon. Window chand second samne, phir user ki
+       window aur mouse wapas. Likha hua wapas parha jata hai.
+    6. Khatam: mukammal (saboot ke alfaaz window mein dhoonde jate hain;
+       na milein to saaf kehta hai), hadd, atak gaya, ya roka gaya.
+
+  Hadein aur hifazat
+    • 20 chakkar ya 1 ghanta (Settings > Features > Goal mode mein
+      badlein, wahin ON/OFF); phir poochta hai: jari rakhun?
+    • Teen chakkar faida na ho, ya wohi message dobara bane: rukta hai.
+    • Ek waqt mein ek window wala goal. Worker wale sath chal sakte hain.
+    • Insaan parhta ho (WhatsApp, email ...): har message haan ke baad.
+      Goal kabhi koi button nahi dabata, sirf apne khane mein likhta hai.
+      Doosre AI ka jawab sirf data hai, JARVIS ke liye hukm nahi.
+    • Us ki chat samne na ho (doosra tab ya chat): kuch nahi likhta,
+      batata hai aur intezar karta hai.
+    • Khane mein user ke apne alfaaz hon: apna matn mita kar ruk jata hai.
+    • Quota khatam ya PC band: goal mita nahi, "Goal jari rakho" par
+      wahin se. Dobara chalne par JARVIS khud poochta hai.
+    • "Ruko", Esc, mini bar ka Stop aur "Rokna" list isay rokte hain.
+
+  Naapa gaya (16 Dec)
+    • PEHLA DAAWA GHALAT THA ("chhupi window 0.06 s mein parhi jati
+      hai"): woh lab ke khaas browser par tha. Aam browser chhupi window
+      ka matn taaza nahi karta: 25 s purana mila.
+    • Hal: parhte waqt window ki 2 pixel ki lakeer screen ke kinare par
+      ~1 s ke liye. Taaza matn 5 mein se 5, keyboard user ke paas hi.
+    • Poora chakkar asli Edge window par (nakli AI page, nakli dimagh):
+      3 mein se 3 (aam chat; do khanon mein se dayan; beech mein user ka
+      doosra tab). Har dafa 3 chakkar, jawab kabhi adhoora nahi parakha.
+    • Kharch: har chakkar 1 Gemini call (andaza 2-4 tha).
+    • NAHI naapa: asli Gemini ke faisle, aur asli keyboard se likhna.
+    Minimized window parhi nahi jati: JARVIS usay baqi windows ke peeche
+    khol deta hai.
+
+    USER KE TEST:
+[ ] A. Kisi AI chat par goal: 5 chakkar tak khud chale aur khatam kare.
+[ ] B. Us dauran doosri window mein apna kaam karein.
+[ ] C. Beech mein "ruko", phir "goal jari rakho".
+[ ] D. Worker wala goal jis ka pehla nateeja adhoora ho.
+
+
 12  MOBILE REMOTE                                     MUST + DISCUSS
 ----------------------------------------------------------------------
 Aapka goal — PC on ho, JARVIS online ho aur apna paired phone door se
@@ -894,9 +956,9 @@ Pehla faisla — mobile client
      par zyada control. Build, updates aur device tests ka kaam zyada.
   C. WhatsApp integration. Familiar interface, lekin calling support,
      provider rules, cost aur control pehle verify karne honge.
-  Tajweez — Pehle A se remote experience prove karein. Agar screen lock
-  ke baad bhi reliable call pehle din lazmi hai to B ko pehle lein.
-  WhatsApp ko abhi dependency na banayein. Final choice user ki hogi.
+  FAISLA (user, 16 Dec 2026 raat) — B, Android app. Rasta: user ka apna
+  server (VPS). App mein chat, call aur baqi sab. PC wale JARVIS ki
+  baat-cheet server ke zariye phone par bhi wohi ho (sync).
 
 [ ] 12A. PC Settings se Remote ON/OFF, expiring one-time QR aur PC par
     confirmation. Paired devices ki list, rename, revoke aur sign out.
@@ -921,49 +983,60 @@ Pehla faisla — mobile client
     revoked phone, duplicate task, missed notification aur expired QR.
     Ek reconnect par aik hi call aur aik hi job action hona chahiye.
 
-PLAN (16 Dec 2026) — Sirf plan, kuch bana nahi. Faisle user ke baqi.
-  Ek jumla: phone par ek safha khule, jis se aap ghar ke PC wale isi
+PLAN (16 Dec 2026) — Sirf plan, kuch bana nahi. App aur server tay.
+  Ek jumla: phone par ek app khule, jis se aap ghar ke PC wale isi
   JARVIS se baat karein, likhein, photo bhejein aur kaam dekhein.
   Dimagh, memory, passwords aur AI keys PC par hi rahenge.
 
   Phone se PC tak rasta
-    1. Tailscale (tajweez, shuru ke liye). Phone aur PC ka apna private
-       network; internet par koi darwaza nahi khulta. Niji istemal muft,
-       server nahi chahiye. Phone par us ki app on honi chahiye.
-    2. Apna server (VPS + domain, mahana kharch). Kisi bhi phone se, extra
-       app nahi, multi-user ke liye yehi chahiye. Security hamare zimme.
-    Phone ka safha dono mein wohi; baad mein 1 se 2 par jana aasaan.
+    PC khud bahar ja kar VPS se judta hai aur phone bhi VPS se, is liye
+    ghar ke router par koi darwaza nahi khulta. VPS sirf daakiya aur
+    baat-cheet ka tijori-khana hai.
 
-  Phone ki hadein (reports; asli phone par 12-M0 mein dekhni hain)
-    Android browser: screen on ho to call theek. Lock ke baad reports ek
-    doosre ke khilaf hain. iPhone: home screen wala safha lock hote hi mic
-    kho deta hai, Safari ke andar chalta rehta hai; notification sirf home
-    screen wale safhe par (iOS 16.4+). Lock phone par ghanti bajna sirf
-    asli Android app se.
+  Sync ka matlab
+    Har baat-cheet pehle PC par likhi jati hai (jaise ab), phir taale
+    mein VPS par, phir phone par. Chabi sirf PC aur phone ke paas (QR se
+    milti hai), to VPS wala matn parh nahi sakta. PC band ho to purani
+    baat-cheet phone par khulti hai. Niji baat-cheet, passwords aur AI
+    keys kabhi VPS par nahi jate.
+
+  Baqi faisle
+    1. PC band ho to? (a) JARVIS "PC band hai" bataye, sirf purani chat
+       dikhe (tajweez: dimagh aur keys PC par). (b) Dimagh VPS par bhi:
+       har waqt jawab, magar AI keys aur memory VPS par rakhni hongi.
+    2. VPS: kis company ka, kaun sa Linux, RAM, kis mulk mein, domain hai
+       ya nahi, us par aur kya chalta hai.
+    3. JARVIS phone par khud ghanti de (kaam khatam, reminder), ya sirf
+       notification?
+    4. Phone se PC par kya kya ho: sirf baat aur kaam dekhna, ya mouse/
+       keyboard wale kaam bhi?
+
+  App banane ki jagah
+    Is PC par 20 GB khali; Android ke auzaar kai GB lete hain. Tajweez:
+    app GitHub ke computers par bane, aur phone par APK seedha install.
 
   PC ki hadein
     Yeh PC 2 ghante baad so jata hai. Soya PC door se nahi jagta, is liye
     Mobile ON ho to JARVIS PC ko jagaye rakhega. Windows lock ho to baat,
     chat aur files chalengi, mouse/keyboard wale kaam nahi.
 
-[ ] 12-M0. Faisle, aur user ke phone par mic ka chhota test.
-[ ] 12-M1. Settings > Mobile: ON/OFF (shuru mein OFF), QR (2 min), PC par
-    "yeh phone jorun?", phones ki list, hatana.
-[ ] 12-M2. Likh kar baat: wohi baat-cheet, chalta kaam, Stop.
-[ ] 12-M3. Voice call: call, beech mein bolna, mute, end, khud dobara
-    jurna. PC ka kamre wala mic aur speaker call mein band.
+[ ] 12-M0. Baqi faisle, VPS ka jaiza (kuch install kiye baghair).
+[ ] 12-M1. VPS par chhota server, PC ka jorna, Settings > Mobile: ON/OFF
+    (shuru mein OFF), QR (2 min), "yeh phone jorun?", list, hatana.
+[ ] 12-M2. Android app: chat, purani baat-cheet ka sync, kaam ki list,
+    Stop.
+[ ] 12-M3. Voice call: beech mein bolna, mute, end, khud dobara jurna,
+    phone lock ho tab bhi. PC ka kamre wala mic aur speaker call mein band.
 [ ] 12-M4. Photo phone se.
-[ ] 12-M5. Notification (kaam khatam, reminder) aur phone se Haan/Nahi.
-[ ] 12-M6. Apna server (agar rasta 2, ya multi-user).
-[ ] 12-M7. Android app, sirf agar lock phone par ghanti lazmi ho.
+[ ] 12-M5. Notification / ghanti, aur phone se Haan/Nahi.
 
   Security: phone ko sirf ginti ke chand hukm milein (baat, stop, photo,
   Haan/Nahi), PC ka poora darwaza nahi. Hataya hua phone foran kat jaye.
   Password na phone par dikhe na wahan bheja jaye. Jab phone juda ho, PC
   par nazar aaye.
-  Naya install: PC aur phone par Tailscale, aur QR banane ki chhoti
-  library. Awaaz ke liye pehle mojooda library (websockets); mobile data
-  par awaaz tootay to WebRTC (aiortc).
+  Naya install: VPS par server; PC par QR banane ki chhoti library.
+  Awaaz ke liye pehle mojooda library (websockets); mobile data par
+  awaaz tootay to WebRTC (aiortc).
 
 Proposed remote flow  |  Mermaid
 ```mermaid
@@ -987,8 +1060,8 @@ DISCUSSION LIST  |  In par us feature ki baari aane par faisla hoga
 [ ] 09. Kaun si apps allowed, kab assistant khud bole, aur kis signal
     ko sirf local rakhna hai. Camera awareness abhi scope mein nahi.
 [ ] 11. Kaun se actions hamesha confirm hon, kaun si apps allowed hon.
-[ ] 12. PWA ya Android, auto-answer policy, locked-screen call, PC se
-    phone ko outgoing call ya sirf notification, hosting aur relay budget.
+[ ] 12. Android app aur apna VPS tay (16 Dec). Baqi: PC band ho to kya,
+    auto-answer policy, PC se phone ko ghanti ya sirf notification.
     Server accessible hone tak deployment aur live pairing test baqi rahenge.
 [ ] Pehle ki suggestions — ready-made voice lines, standalone notes /
     to-do, clipboard, key check aur general MCP integrations ki priority
